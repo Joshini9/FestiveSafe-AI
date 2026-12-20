@@ -618,6 +618,15 @@ export async function getResponderDashboard(
   }));
 }
 
+export async function getResponderIncidents(
+  responderId: string
+): Promise<Array<IncidentDetail & { event_name: string }>> {
+  const result = await request<{
+    incidents: Array<IncidentDetail & { event_name: string }>;
+  }>(`/responders/${encodeURIComponent(responderId)}/incidents`);
+  return result.incidents;
+}
+
 export async function listResponderAssignments(
   responderId: string
 ): Promise<ResponderAssignmentView[]> {

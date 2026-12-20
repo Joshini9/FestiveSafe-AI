@@ -37,7 +37,7 @@ import {
   parseAndValidateBody,
 } from "./http.js";
 
-async function enrichDetailWithMediaUrls(
+export async function enrichDetailWithMediaUrls(
   detail: IncidentDetail,
   repoMode: "local" | "dynamodb"
 ): Promise<IncidentDetail> {
@@ -183,13 +183,28 @@ export async function handler(
     // POST or PATCH /incidents/{incidentId}/status — COORDINATOR only + event access
     const statusMatch = rawPath.match(/^\/incidents\/([^/]+)\/status$/);
     if ((method === "POST" || method === "PATCH") && statusMatch) {
-      requireRole(auth, ["COORDINATOR"]);
+      requireRole(auth, ["COORDINATOR", "RESPONDER"]);
       const incidentId = decodeURIComponent(statusMatch[1]!);
       const existing = await repo.findIncidentDetailById(incidentId);
       if (!existing) {
         return errorResponse(404, "INCIDENT_NOT_FOUND", "Incident not found");
       }
-      requireEventAccess(auth, existing.incident.event_id);
+      if (auth.role === "RESPONDER") {
+        if (
+          !auth.responder_id ||
+          !(await repo.listResponders(existing.incident.event_id)).some(
+            (responder) => responder.responder_id === auth.responder_id
+          )
+        ) {
+          throw new AuthError(
+            403,
+            "FORBIDDEN_RESPONDER_ACCESS",
+            "Responders can only update reports for their assigned events"
+          );
+        }
+      } else {
+        requireEventAccess(auth, existing.incident.event_id);
+      }
 
       const parsed = parseAndValidateBody(event, transitionStatusSchema);
       if (!parsed.ok) return parsed.response;

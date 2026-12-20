@@ -16,12 +16,16 @@ import { useCallback, useEffect, useState } from "react";
 import {
   acknowledgeAssignment,
   getResponderDashboard,
+  getResponderIncidents,
   startAssignmentWork,
   submitAssignmentCompletion,
+  transitionIncidentStatus,
 } from "@/lib/api";
 import { RequireAuth, useAuth } from "@/lib/auth";
 import {
   CATEGORY_LABELS,
+  type IncidentDetail,
+  type IncidentStatus,
   type ResponderAssignmentView,
   type ResponderRecord,
 } from "@/lib/types";
@@ -40,6 +44,7 @@ function ResponderDashboardInner() {
 
   const [responder, setResponder] = useState<ResponderRecord | null>(null);
   const [assignments, setAssignments] = useState<ResponderAssignmentView[]>([]);
+  const [incidents, setIncidents] = useState<Array<IncidentDetail & { event_name: string }>>([]);
   const [loading, setLoading] = useState(true);
   const [actionLoading, setActionLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -61,6 +66,7 @@ function ResponderDashboardInner() {
       const data = await getResponderDashboard(responderId);
       setResponder(data.responder);
       setAssignments(data.assignments);
+      setIncidents(await getResponderIncidents(responderId));
     } catch (err) {
       setError(
         err instanceof Error ? err.message : "Failed to load assignments"
@@ -69,6 +75,21 @@ function ResponderDashboardInner() {
       setLoading(false);
     }
   }, [responderId]);
+
+  async function updateIncidentStatus(incidentId: string, status: IncidentStatus, version: number) {
+    setActionLoading(true);
+    setError(null);
+    setSuccess(null);
+    try {
+      await transitionIncidentStatus(incidentId, { status, expected_version: version });
+      setSuccess(`Report status updated to ${status.replaceAll("_", " ")}.`);
+      await loadAssignments();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to update report status");
+    } finally {
+      setActionLoading(false);
+    }
+  }
 
   useEffect(() => {
     loadAssignments();
@@ -189,12 +210,54 @@ function ResponderDashboardInner() {
         </div>
       )}
 
+      {!loading && incidents.length > 0 && (
+        <section className="space-y-4">
+          <h2 className="text-xl font-bold text-[#24142F]">Reports for Your Events</h2>
+          {incidents.map((detail) => {
+            const { incident, zone } = detail;
+            return (
+              <article key={incident.incident_id} className="rounded-2xl border border-[#E7DCC8] bg-white p-6 shadow-sm space-y-3">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <h3 className="font-bold text-[#24142F]">{CATEGORY_LABELS[incident.category]}</h3>
+                    <p className="text-sm text-[#756B78]">{detail.event_name} · {zone?.name ?? incident.zone_id}</p>
+                  </div>
+                  <span className="rounded-full bg-[#24142F] px-3 py-1 text-xs font-bold text-[#F5A623]">
+                    {incident.status === "RECEIVED" || incident.status === "UNDER_REVIEW" || incident.status === "VERIFIED" || incident.status === "ASSIGNED" ? "Pending" : incident.status.replaceAll("_", " ")}
+                  </span>
+                </div>
+                {detail.reports.map((report) => (
+                  <div key={report.report_id} className="rounded-xl bg-[#FFF8ED] border border-[#E7DCC8] p-3.5 text-sm text-[#191820]">
+                    <p>{report.original_text}</p>
+                    <div className="mt-2 flex flex-wrap gap-2">
+                      {report.media_keys.map((key) => detail.media_urls?.[key] && (
+                        <a key={key} href={detail.media_urls[key]} target="_blank" rel="noreferrer">
+                          <img src={detail.media_urls[key]} alt="Report attachment" className="h-20 w-20 rounded-lg object-cover" />
+                        </a>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+                <div className="flex flex-wrap gap-2">
+                  {incident.status !== "IN_PROGRESS" && incident.status !== "RESOLVED" && incident.status !== "REJECTED" && (
+                    <button type="button" disabled={actionLoading} onClick={() => updateIncidentStatus(incident.incident_id, "IN_PROGRESS", incident.version)} className="rounded-xl bg-[#24142F] px-4 py-2 text-sm font-bold text-[#F5A623] disabled:opacity-50">Accept / Mark In Progress</button>
+                  )}
+                  {incident.status === "IN_PROGRESS" && (
+                    <button type="button" disabled={actionLoading} onClick={() => updateIncidentStatus(incident.incident_id, "RESOLVED", incident.version)} className="rounded-xl bg-[#16866A] px-4 py-2 text-sm font-bold text-white disabled:opacity-50">Mark Resolved</button>
+                  )}
+                </div>
+              </article>
+            );
+          })}
+        </section>
+      )}
+
       {loading ? (
         <div className="py-16 text-center text-sm text-[#756B78] flex items-center justify-center gap-2">
           <Loader2 className="w-4 h-4 animate-spin text-[#D98216]" />
           <span>Loading your assignments...</span>
         </div>
-      ) : assignments.length === 0 ? (
+      ) : assignments.length === 0 && incidents.length === 0 ? (
         <div className="rounded-2xl border border-[#E7DCC8] bg-white p-10 text-center text-sm text-[#756B78] shadow-sm">
           No assignments assigned to you yet.
         </div>

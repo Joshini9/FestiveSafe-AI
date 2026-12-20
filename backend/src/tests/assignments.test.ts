@@ -68,6 +68,68 @@ describe("Phase 2B Responder Management & Assignment Lifecycle", () => {
     fs.rmSync(tempDir, { recursive: true, force: true });
   });
 
+  it("shows event reports to its responder and publishes responder status updates", async () => {
+    const adminRes = await authHandler(
+      makeEvent("POST", "/auth/local/login", { user_id: "user_admin_local" })
+    );
+    const adminToken = (JSON.parse(adminRes.body!) as { token: string }).token;
+    const responderRes = await authHandler(
+      makeEvent("POST", "/auth/local/login", { user_id: "user_resp_rohit" })
+    );
+    const responderToken = (JSON.parse(responderRes.body!) as { token: string }).token;
+    const eventId = "evt_winter_lights_2026";
+    const zoneId = "zone_main_gate";
+
+    const qrRes = await eventsHandler(
+      makeEvent("POST", `/events/${eventId}/qr`, { zone_id: zoneId }, adminToken)
+    );
+    const { token } = JSON.parse(qrRes.body!) as { token: string };
+    const reportRes = await publicHandler(
+      makeEvent("POST", "/public/reports", {
+        qr_token: token,
+        zone_id: zoneId,
+        category: "SECURITY",
+        description: "Loose barrier reported by the north entrance.",
+        anonymous: true,
+        consent_acknowledged: true,
+      })
+    );
+    const { reference_code } = JSON.parse(reportRes.body!) as { reference_code: string };
+
+    const listRes = await respondersHandler(
+      makeEvent("GET", "/responders/resp_rohit_crowd/incidents", undefined, responderToken)
+    );
+    expect(listRes.statusCode).toBe(200);
+    const listed = JSON.parse(listRes.body!) as {
+      incidents: Array<{
+        event_name: string;
+        incident: { incident_id: string; status: string; version: number };
+        reports: Array<{ original_text: string }>;
+      }>;
+    };
+    expect(listed.incidents).toHaveLength(1);
+    expect(listed.incidents[0]?.event_name).toBe("Winter Lights Festival 2026");
+    expect(listed.incidents[0]?.reports[0]?.original_text).toBe(
+      "Loose barrier reported by the north entrance."
+    );
+
+    const incident = listed.incidents[0]!.incident;
+    const updateRes = await incidentsHandler(
+      makeEvent(
+        "POST",
+        `/incidents/${incident.incident_id}/status`,
+        { status: "IN_PROGRESS", expected_version: incident.version },
+        responderToken
+      )
+    );
+    expect(updateRes.statusCode).toBe(200);
+
+    const statusRes = await publicHandler(
+      makeEvent("GET", `/public/status/${encodeURIComponent(reference_code)}`)
+    );
+    expect(JSON.parse(statusRes.body!).public_status).toBe("In progress");
+  });
+
   it("handles assignment, duplicate prevention, reassignment, acknowledgement, completion review, and public privacy", async () => {
     const adminRes = await authHandler(
       makeEvent("POST", "/auth/local/login", { user_id: "user_admin_local" })

@@ -8,6 +8,8 @@ import {
   requireRole,
 } from "../auth/middleware.js";
 import { AuthError } from "../auth/types.js";
+import { getAllowedNextStatuses } from "../domain/lifecycle.js";
+import { enrichDetailWithMediaUrls } from "./incidents.js";
 import {
   createResponderSchema,
   submitCompletionSchema,
@@ -86,6 +88,47 @@ export async function handler(
     const assignmentsMatch = rawPath.match(
       /^\/responders\/([^/]+)\/assignments$/
     );
+    const incidentsMatch = rawPath.match(/^\/responders\/([^/]+)\/incidents$/);
+    if (method === "GET" && incidentsMatch) {
+      requireRole(auth, ["RESPONDER"]);
+      const responderId = decodeURIComponent(incidentsMatch[1]!);
+      if (auth.responder_id !== responderId) {
+        throw new AuthError(
+          403,
+          "FORBIDDEN_RESPONDER_ACCESS",
+          "Responders can only view reports for their own assigned events"
+        );
+      }
+
+      const events = await Promise.all(
+        (await repo.listEvents()).map(async (eventRecord) => {
+          const eventId = eventRecord.event_id;
+          const responders = await repo.listResponders(eventId);
+          if (
+            !responders.some((responder) => responder.responder_id === responderId)
+          ) {
+            return [];
+          }
+          const incidents = await repo.listIncidents(eventId);
+          return Promise.all(
+            incidents.map(async (incident) => {
+              const detail = await repo.getIncidentDetail(eventId, incident.incident_id);
+              if (!detail) return null;
+              const enriched = await enrichDetailWithMediaUrls(detail, repo.mode);
+              return {
+                ...enriched,
+                event_name: eventRecord.name,
+                allowed_next_statuses: getAllowedNextStatuses(detail.incident.status),
+              };
+            })
+          );
+        })
+      );
+      return jsonResponse(200, {
+        incidents: events.flat().filter((item) => item !== null),
+      });
+    }
+
     if (method === "GET" && assignmentsMatch) {
       const responderId = decodeURIComponent(assignmentsMatch[1]!);
       if (auth.role === "RESPONDER") {
@@ -104,9 +147,16 @@ export async function handler(
         repo.listResponderAssignments(responderId),
         repo.getResponder(responderId),
       ]);
-      const scoped = assignments.filter((a) =>
-        auth.assigned_event_ids.includes(a.incident.event_id)
-      );
+      // A responder's own assignment is the source of their event access.
+      // Cognito event claims (and local user event membership) may not include
+      // events added through incident assignment, so do not hide own assignments
+      // behind that separate membership list.
+      const scoped =
+        auth.role === "RESPONDER"
+          ? assignments
+          : assignments.filter((a) =>
+              auth.assigned_event_ids.includes(a.incident.event_id)
+            );
       return jsonResponse(200, { responder, assignments: scoped });
     }
 
