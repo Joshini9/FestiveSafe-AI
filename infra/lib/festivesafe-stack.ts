@@ -1,3 +1,4 @@
+import { execFileSync } from "child_process";
 import * as path from "path";
 import * as cdk from "aws-cdk-lib";
 import * as apigwv2 from "aws-cdk-lib/aws-apigatewayv2";
@@ -72,6 +73,10 @@ export class FestiveSafeStack extends cdk.Stack {
       userPoolName: `festivesafe-${props.stage}-users`,
       selfSignUpEnabled: false,
       signInAliases: { email: true },
+      customAttributes: {
+        event_ids: new cognito.StringAttribute({ mutable: true }),
+        responder_id: new cognito.StringAttribute({ mutable: true }),
+      },
       passwordPolicy: {
         minLength: 10,
         requireLowercase: true,
@@ -108,8 +113,53 @@ export class FestiveSafeStack extends cdk.Stack {
       removalPolicy,
     });
 
-    const backendCode = lambda.Code.fromAsset(
-      path.join(__dirname, "../../backend/dist")
+    const backendRoot = path.join(__dirname, "../../backend");
+    const bundleScript = path.join(backendRoot, "scripts/bundle-lambdas.mjs");
+    const backendCode = lambda.Code.fromAsset(backendRoot, {
+      exclude: [
+        "node_modules",
+        "dist",
+        "dist-lambda",
+        ".local-data",
+        "src/tests",
+      ],
+      bundling: {
+        image: lambda.Runtime.NODEJS_22_X.bundlingImage,
+        command: [
+          "bash",
+          "-c",
+          "npm ci --omit=dev && node scripts/bundle-lambdas.mjs /asset-output",
+        ],
+        local: {
+          tryBundle(outputDir: string) {
+            execFileSync(process.execPath, [bundleScript, outputDir], {
+              cwd: backendRoot,
+              stdio: "inherit",
+            });
+            return true;
+          },
+        },
+      },
+    });
+
+    const qrSigningSecretParam = new cdk.CfnParameter(this, "QrSigningSecret", {
+      type: "String",
+      noEcho: true,
+      minLength: 32,
+      description:
+        "Required HMAC-SHA256 secret (min 32 chars) for signing zone QR tokens. Pass via --parameters QrSigningSecret=...",
+    });
+
+    const referenceHashSaltParam = new cdk.CfnParameter(
+      this,
+      "ReferenceHashSalt",
+      {
+        type: "String",
+        noEcho: true,
+        minLength: 16,
+        description:
+          "Required salt (min 16 chars) for SHA-256 public reference code hashing. Pass via --parameters ReferenceHashSalt=...",
+      }
     );
 
     const commonLambdaEnv = {
@@ -120,6 +170,8 @@ export class FestiveSafeStack extends cdk.Stack {
       EVIDENCE_BUCKET_NAME: evidenceBucket.bucketName,
       COGNITO_USER_POOL_ID: userPool.userPoolId,
       COGNITO_CLIENT_ID: userPoolClient.userPoolClientId,
+      QR_SIGNING_SECRET: qrSigningSecretParam.valueAsString,
+      REFERENCE_HASH_SALT: referenceHashSaltParam.valueAsString,
       BEDROCK_REGION: "ap-south-1",
       BEDROCK_MODEL_ID: "apac.amazon.nova-lite-v1:0",
       BEDROCK_ENABLED: "false",
@@ -203,7 +255,9 @@ export class FestiveSafeStack extends cdk.Stack {
     coreTable.grantReadWriteData(publicFn);
     coreTable.grantReadWriteData(incidentsFn);
     coreTable.grantReadWriteData(respondersFn);
+    coreTable.grantReadData(authFn);
     evidenceBucket.grantPut(publicFn);
+    evidenceBucket.grantRead(incidentsFn);
 
     const novaLiteInferenceProfileArn = `arn:aws:bedrock:${this.region}:${this.account}:inference-profile/apac.amazon.nova-lite-v1:0`;
     const apacNovaLiteDestinationRegions = [
@@ -227,7 +281,7 @@ export class FestiveSafeStack extends cdk.Stack {
     publicFn.addToRolePolicy(bedrockInvokePolicy);
     incidentsFn.addToRolePolicy(bedrockInvokePolicy);
 
-    // 5. API Gateway HTTP API (lower cost than REST API)
+    // 5. API Gateway HTTP API (lower cost than REST API) with stage throttling
     const httpApi = new apigwv2.HttpApi(this, "HttpApi", {
       apiName: `festivesafe-${props.stage}-api`,
       corsPreflight: {
@@ -241,6 +295,30 @@ export class FestiveSafeStack extends cdk.Stack {
         allowOrigins: ["*"],
       },
     });
+
+    const defaultStage = httpApi.defaultStage?.node.defaultChild as
+      | apigwv2.CfnStage
+      | undefined;
+    if (defaultStage) {
+      defaultStage.defaultRouteSettings = {
+        throttlingBurstLimit: 100,
+        throttlingRateLimit: 50,
+      };
+      defaultStage.routeSettings = {
+        "POST /public/reports": {
+          throttlingBurstLimit: 20,
+          throttlingRateLimit: 10,
+        },
+        "POST /public/reports/upload-url": {
+          throttlingBurstLimit: 20,
+          throttlingRateLimit: 10,
+        },
+        "GET /public/status/{referenceCode}": {
+          throttlingBurstLimit: 30,
+          throttlingRateLimit: 15,
+        },
+      };
+    }
 
     const eventsIntegration = new HttpLambdaIntegration("EventsIntegration", eventsFn);
     const publicIntegration = new HttpLambdaIntegration("PublicIntegration", publicFn);
@@ -359,6 +437,11 @@ export class FestiveSafeStack extends cdk.Stack {
     });
     httpApi.addRoutes({
       path: "/incidents/{incidentId}/ai-retry",
+      methods: [apigwv2.HttpMethod.POST],
+      integration: incidentsIntegration,
+    });
+    httpApi.addRoutes({
+      path: "/incidents/{incidentId}/links",
       methods: [apigwv2.HttpMethod.POST],
       integration: incidentsIntegration,
     });

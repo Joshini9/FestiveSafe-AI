@@ -1,3 +1,5 @@
+import { GetObjectCommand, S3Client } from "@aws-sdk/client-s3";
+import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import type {
   APIGatewayProxyEventV2,
   APIGatewayProxyStructuredResultV2,
@@ -11,9 +13,11 @@ import {
 } from "../auth/middleware.js";
 import { AuthError } from "../auth/types.js";
 import { getAllowedNextStatuses } from "../domain/lifecycle.js";
+import type { IncidentDetail } from "../domain/types.js";
 import {
   addCoordinatorNoteSchema,
   assignIncidentSchema,
+  linkIncidentSchema,
   listAuditQuerySchema,
   listIncidentsQuerySchema,
   reviewAiAnalysisSchema,
@@ -32,6 +36,51 @@ import {
   jsonResponse,
   parseAndValidateBody,
 } from "./http.js";
+
+async function enrichDetailWithMediaUrls(
+  detail: IncidentDetail,
+  repoMode: "local" | "dynamodb"
+): Promise<IncidentDetail> {
+  const keys = Array.from(
+    new Set(detail.reports.flatMap((r) => r.media_keys ?? []))
+  );
+  if (keys.length === 0) {
+    return { ...detail, media_urls: {} };
+  }
+  const mediaUrls: Record<string, string> = {};
+  if (repoMode === "dynamodb" && process.env.EVIDENCE_BUCKET_NAME) {
+    const s3 = new S3Client({
+      region: process.env.AWS_REGION || "ap-south-1",
+    });
+    for (const key of keys) {
+      const cmd = new GetObjectCommand({
+        Bucket: process.env.EVIDENCE_BUCKET_NAME,
+        Key: key,
+      });
+      mediaUrls[key] = await getSignedUrl(s3, cmd, { expiresIn: 900 });
+    }
+  } else {
+    const localApiBase =
+      process.env.LOCAL_API_BASE_URL || "http://localhost:3001";
+    const base = localApiBase.replace(/\/$/, "");
+    for (const key of keys) {
+      mediaUrls[key] = `${base}/local-uploads/${encodeURIComponent(key)}`;
+    }
+  }
+  return { ...detail, media_urls: mediaUrls };
+}
+
+async function detailResponse(
+  statusCode: number,
+  detail: IncidentDetail,
+  repoMode: "local" | "dynamodb"
+): Promise<APIGatewayProxyStructuredResultV2> {
+  const enriched = await enrichDetailWithMediaUrls(detail, repoMode);
+  return jsonResponse(statusCode, {
+    ...enriched,
+    allowed_next_statuses: getAllowedNextStatuses(detail.incident.status),
+  });
+}
 
 export async function handler(
   event: APIGatewayProxyEventV2
@@ -71,9 +120,28 @@ export async function handler(
         );
       }
 
-      const incidents = await repo.listIncidents(eventId, queryParsed.data);
-      const zones = await repo.listZones(eventId);
+      const [incidents, zones, aiAnalyses] = await Promise.all([
+        repo.listIncidents(eventId, queryParsed.data),
+        repo.listZones(eventId),
+        repo.listEventAiAnalyses(eventId),
+      ]);
       const zoneById = new Map(zones.map((z) => [z.zone_id, z.name]));
+      const latestAiByIncident = new Map<
+        string,
+        { status: string; review_status: string; is_mock: boolean }
+      >();
+      const sortedAi = [...aiAnalyses].sort((a, b) =>
+        b.processed_at.localeCompare(a.processed_at)
+      );
+      for (const ai of sortedAi) {
+        if (!latestAiByIncident.has(ai.incident_id)) {
+          latestAiByIncident.set(ai.incident_id, {
+            status: ai.status,
+            review_status: ai.review_status,
+            is_mock: ai.is_mock,
+          });
+        }
+      }
 
       return jsonResponse(200, {
         event: {
@@ -83,9 +151,17 @@ export async function handler(
         },
         incidents: incidents.map((inc) => {
           const { reporter_reference_hash: _omit, ...safeInc } = inc;
+          const aiMeta = latestAiByIncident.get(inc.incident_id);
           return {
             ...safeInc,
             zone_name: zoneById.get(inc.zone_id) ?? inc.zone_id,
+            ai_status: aiMeta?.status ?? "NONE",
+            ...(aiMeta
+              ? {
+                  ai_review_status: aiMeta.review_status,
+                  ai_is_mock: aiMeta.is_mock,
+                }
+              : {}),
           };
         }),
       });
@@ -101,10 +177,7 @@ export async function handler(
         return errorResponse(404, "INCIDENT_NOT_FOUND", "Incident not found");
       }
       requireEventAccess(auth, detail.incident.event_id);
-      return jsonResponse(200, {
-        ...detail,
-        allowed_next_statuses: getAllowedNextStatuses(detail.incident.status),
-      });
+      return detailResponse(200, detail, repo.mode);
     }
 
     // POST or PATCH /incidents/{incidentId}/status — COORDINATOR only + event access
@@ -131,10 +204,7 @@ export async function handler(
         note: parsed.data.note,
       });
 
-      return jsonResponse(200, {
-        ...detail!,
-        allowed_next_statuses: getAllowedNextStatuses(detail!.incident.status),
-      });
+      return detailResponse(200, detail!, repo.mode);
     }
 
     // PATCH or POST /incidents/{incidentId}/priority — COORDINATOR only + event access
@@ -160,10 +230,7 @@ export async function handler(
         note: parsed.data.note,
       });
 
-      return jsonResponse(200, {
-        ...detail!,
-        allowed_next_statuses: getAllowedNextStatuses(detail!.incident.status),
-      });
+      return detailResponse(200, detail!, repo.mode);
     }
 
     // POST /incidents/{incidentId}/notes — COORDINATOR only + event access
@@ -188,12 +255,7 @@ export async function handler(
         actor_mode: auth.auth_mode,
       });
 
-      return jsonResponse(201, {
-        ...res!.detail,
-        allowed_next_statuses: getAllowedNextStatuses(
-          res!.detail.incident.status
-        ),
-      });
+      return detailResponse(201, res!.detail, repo.mode);
     }
 
     // POST /incidents/{incidentId}/assign — COORDINATOR only + event access
@@ -221,10 +283,7 @@ export async function handler(
         note: parsed.data.note,
       });
 
-      return jsonResponse(200, {
-        ...detail!,
-        allowed_next_statuses: getAllowedNextStatuses(detail!.incident.status),
-      });
+      return detailResponse(200, detail!, repo.mode);
     }
 
     // POST /incidents/{incidentId}/review-completion — COORDINATOR only + event access
@@ -253,10 +312,7 @@ export async function handler(
         note: parsed.data.note,
       });
 
-      return jsonResponse(200, {
-        ...detail!,
-        allowed_next_statuses: getAllowedNextStatuses(detail!.incident.status),
-      });
+      return detailResponse(200, detail!, repo.mode);
     }
 
     // POST /incidents/{incidentId}/ai-review — COORDINATOR only + event access
@@ -284,10 +340,7 @@ export async function handler(
         note: parsed.data.note,
       });
 
-      return jsonResponse(200, {
-        ...detail!,
-        allowed_next_statuses: getAllowedNextStatuses(detail!.incident.status),
-      });
+      return detailResponse(200, detail!, repo.mode);
     }
 
     // POST /incidents/{incidentId}/ai-retry — COORDINATOR only + event access
@@ -333,10 +386,34 @@ export async function handler(
       );
 
       const refreshed = await repo.findIncidentDetailById(incidentId);
-      return jsonResponse(200, {
-        ...refreshed!,
-        allowed_next_statuses: getAllowedNextStatuses(refreshed!.incident.status),
+      return detailResponse(200, refreshed!, repo.mode);
+    }
+
+    // POST /incidents/{incidentId}/links — COORDINATOR only + event access (Phase 4)
+    const linksMatch = rawPath.match(/^\/incidents\/([^/]+)\/links$/);
+    if (method === "POST" && linksMatch) {
+      requireRole(auth, ["COORDINATOR"]);
+      const incidentId = decodeURIComponent(linksMatch[1]!);
+      const existing = await repo.findIncidentDetailById(incidentId);
+      if (!existing) {
+        return errorResponse(404, "INCIDENT_NOT_FOUND", "Incident not found");
+      }
+      requireEventAccess(auth, existing.incident.event_id);
+
+      const parsed = parseAndValidateBody(event, linkIncidentSchema);
+      if (!parsed.ok) return parsed.response;
+
+      const detail = await repo.linkOrSeparateIncidents({
+        incident_id: incidentId,
+        target_incident_id: parsed.data.target_incident_id,
+        relationship_type: parsed.data.relationship_type,
+        expected_version: parsed.data.expected_version,
+        actor_id: auth.user_id,
+        actor_mode: auth.auth_mode,
+        note: parsed.data.note,
       });
+
+      return detailResponse(200, detail!, repo.mode);
     }
 
     // GET /events/{eventId}/audit — EVENT_ADMIN or COORDINATOR + event access

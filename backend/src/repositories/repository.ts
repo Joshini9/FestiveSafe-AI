@@ -9,6 +9,7 @@ import type {
   IncidentCategory,
   IncidentDetail,
   IncidentHistoryRecord,
+  IncidentLinkAction,
   IncidentRecord,
   IncidentStatus,
   Priority,
@@ -17,6 +18,7 @@ import type {
   ResponderAssignmentView,
   ResponderRecord,
   ResponderStatus,
+  UserProfileRecord,
   ZoneRecord,
   ZoneType,
 } from "../domain/types.js";
@@ -100,6 +102,7 @@ export interface CreateReportAndIncidentInput {
   anonymous: boolean;
   consent_acknowledged: boolean;
   media_keys: string[];
+  client_submission_id?: string;
   reference_code: string;
   reporter_reference_hash: string;
 }
@@ -107,11 +110,13 @@ export interface CreateReportAndIncidentInput {
 export interface CreateReportAndIncidentResult {
   report: ReportRecord;
   incident: IncidentRecord;
+  deduplicated?: boolean;
 }
 
 export interface ListIncidentsFilters {
   status?: IncidentStatus;
   category?: IncidentCategory;
+  priority?: Priority;
   zone_id?: string;
   search?: string;
 }
@@ -190,6 +195,16 @@ export interface ReviewAiAnalysisInput {
   note?: string;
 }
 
+export interface LinkIncidentInput {
+  incident_id: string;
+  target_incident_id: string;
+  relationship_type: IncidentLinkAction;
+  expected_version: number;
+  actor_id: string;
+  actor_mode: "local_dev" | "cognito";
+  note?: string;
+}
+
 export interface FestiveSafeRepository {
   readonly mode: "local" | "dynamodb";
   listEvents(): Promise<EventRecord[]>;
@@ -236,6 +251,7 @@ export interface FestiveSafeRepository {
 
   // Phase 2B: Responder Management & Assignments
   listResponders(eventId: string): Promise<ResponderRecord[]>;
+  getResponder(responderId: string): Promise<ResponderRecord | null>;
   createResponder(
     eventId: string,
     input: CreateResponderInput
@@ -277,11 +293,19 @@ export interface FestiveSafeRepository {
   grantEventAccessToUser(userId: string, eventId: string): Promise<void>;
 
   // Phase 2E: Separate AI Analysis Storage & Human Review
+  listEventAiAnalyses(eventId: string): Promise<AiAnalysisRecord[]>;
   saveAiAnalysis(
     record: AiAnalysisRecord,
     retryActor?: { actor_id: string; actor_mode: "local_dev" | "cognito" }
   ): Promise<void>;
   reviewAiAnalysis(input: ReviewAiAnalysisInput): Promise<IncidentDetail | null>;
+
+  // Phase 4: Related-Report & Duplicate Linking
+  linkOrSeparateIncidents(input: LinkIncidentInput): Promise<IncidentDetail | null>;
+
+  // Cognito / DynamoDB User Profile Lookup
+  findUserProfileByCognitoSub(cognitoSub: string): Promise<UserProfileRecord | null>;
+  upsertUserProfile(profile: UserProfileRecord): Promise<UserProfileRecord>;
 
   getPublicStatus(
     referenceHash: string,

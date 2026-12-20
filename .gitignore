@@ -12,6 +12,8 @@ frontend/build/
 # TypeScript / Build outputs
 dist/
 */dist/
+dist-lambda/
+*/dist-lambda/
 *.tsbuildinfo
 
 # AWS CDK

@@ -2,6 +2,7 @@ import { randomUUID } from "crypto";
 import * as fs from "fs";
 import * as path from "path";
 import { canTransitionStatus } from "../domain/lifecycle.js";
+import { findRelatedIncidentCandidates } from "../domain/similarity.js";
 import type { LocalUserRecord } from "../auth/types.js";
 import {
   PUBLIC_STATUS_LABELS,
@@ -11,8 +12,10 @@ import {
   type EventRecord,
   type IncidentDetail,
   type IncidentHistoryRecord,
+  type IncidentLinkRecord,
   type IncidentRecord,
   type IncidentStatus,
+  type LinkedIncidentSummary,
   type PublicStatusResult,
   type ReferenceLookupRecord,
   type ReportIncidentLink,
@@ -20,6 +23,8 @@ import {
   type ResponderAssignmentView,
   type ResponderRecord,
   type ResponderStatus,
+  type SeparatedIncidentRecord,
+  type UserProfileRecord,
   type ZoneRecord,
 } from "../domain/types.js";
 import {
@@ -35,6 +40,7 @@ import {
   type CreateResponderInput,
   type CreateZoneInput,
   type FestiveSafeRepository,
+  type LinkIncidentInput,
   type ListAuditFilters,
   type ListIncidentsFilters,
   type ReviewAiAnalysisInput,
@@ -51,6 +57,9 @@ interface LocalStoreData {
   reports: ReportRecord[];
   incidents: IncidentRecord[];
   links: ReportIncidentLink[];
+  incident_links: IncidentLinkRecord[];
+  separated_incidents: SeparatedIncidentRecord[];
+  user_profiles: UserProfileRecord[];
   references: ReferenceLookupRecord[];
   history: IncidentHistoryRecord[];
   notes: CoordinatorNoteRecord[];
@@ -131,6 +140,9 @@ function createInitialSeedData(): LocalStoreData {
     reports: [],
     incidents: [],
     links: [],
+    incident_links: [],
+    separated_incidents: [],
+    user_profiles: [],
     references: [],
     history: [],
     notes: [],
@@ -302,6 +314,9 @@ export class LocalFileRepository implements FestiveSafeRepository {
       reports: parsed.reports ?? [],
       incidents: normalizedIncidents,
       links: parsed.links ?? [],
+      incident_links: parsed.incident_links ?? [],
+      separated_incidents: parsed.separated_incidents ?? [],
+      user_profiles: parsed.user_profiles ?? [],
       references: parsed.references ?? [],
       history: normalizedHistory,
       notes: parsed.notes ?? [],
@@ -317,9 +332,28 @@ export class LocalFileRepository implements FestiveSafeRepository {
     if (!fs.existsSync(dir)) {
       fs.mkdirSync(dir, { recursive: true });
     }
-    const tmpPath = `${this.filePath}.tmp`;
-    fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), "utf8");
-    fs.renameSync(tmpPath, this.filePath);
+    const serialized = JSON.stringify(data, null, 2);
+    const tmpPath = `${this.filePath}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmpPath, serialized, "utf8");
+    try {
+      fs.renameSync(tmpPath, this.filePath);
+    } catch (err: unknown) {
+      const code =
+        typeof err === "object" && err !== null && "code" in err
+          ? String(err.code)
+          : "";
+      if (code === "EPERM" || code === "EBUSY" || code === "EACCES") {
+        // Windows file indexers/AV can momentarily lock rename targets; fall back to direct overwrite.
+        fs.writeFileSync(this.filePath, serialized, "utf8");
+        try {
+          fs.unlinkSync(tmpPath);
+        } catch {
+          // ignore cleanup failure
+        }
+        return;
+      }
+      throw err;
+    }
   }
 
   async listEvents(): Promise<EventRecord[]> {
@@ -436,6 +470,27 @@ export class LocalFileRepository implements FestiveSafeRepository {
     input: CreateReportAndIncidentInput
   ): Promise<CreateReportAndIncidentResult> {
     const store = this.readStore();
+
+    if (input.client_submission_id) {
+      const existingReport = store.reports.find(
+        (r) =>
+          r.event_id === input.event_id &&
+          r.client_submission_id === input.client_submission_id
+      );
+      if (existingReport) {
+        const existingIncident = store.incidents.find(
+          (i) => i.primary_report_id === existingReport.report_id
+        );
+        if (existingIncident) {
+          return {
+            report: existingReport,
+            incident: existingIncident,
+            deduplicated: true,
+          };
+        }
+      }
+    }
+
     const now = new Date().toISOString();
     const reportId = `rep_${randomUUID().slice(0, 12)}`;
     const incidentId = `inc_${randomUUID().slice(0, 12)}`;
@@ -452,6 +507,9 @@ export class LocalFileRepository implements FestiveSafeRepository {
       anonymous: input.anonymous,
       consent_acknowledged: input.consent_acknowledged,
       media_keys: [...input.media_keys],
+      ...(input.client_submission_id
+        ? { client_submission_id: input.client_submission_id }
+        : {}),
       server_received_at: now,
       submission_status: "RECEIVED",
       reference_code: input.reference_code,
@@ -533,17 +591,27 @@ export class LocalFileRepository implements FestiveSafeRepository {
     if (filters?.category) {
       results = results.filter((i) => i.category === filters.category);
     }
+    if (filters?.priority) {
+      results = results.filter((i) => i.priority === filters.priority);
+    }
     if (filters?.zone_id) {
       results = results.filter((i) => i.zone_id === filters.zone_id);
     }
     if (filters?.search) {
       const q = filters.search.toLowerCase();
-      results = results.filter(
-        (i) =>
+      results = results.filter((i) => {
+        if (
           i.summary.toLowerCase().includes(q) ||
           i.reference_code.toLowerCase().includes(q) ||
           i.incident_id.toLowerCase().includes(q)
-      );
+        ) {
+          return true;
+        }
+        const primary = store.reports.find(
+          (r) => r.report_id === i.primary_report_id
+        );
+        return primary ? primary.original_text.toLowerCase().includes(q) : false;
+      });
     }
 
     return results.sort((a, b) => b.created_at.localeCompare(a.created_at));
@@ -595,6 +663,60 @@ export class LocalFileRepository implements FestiveSafeRepository {
         .sort((a, b) => b.processed_at.localeCompare(a.processed_at))[0] ??
       null;
 
+    const eventZones = store.zones.filter((z) => z.event_id === incident.event_id);
+    const zonesById = new Map(eventZones.map((z) => [z.zone_id, z]));
+    const incidentLinks = store.incident_links.filter(
+      (l) => l.incident_id === incident.incident_id
+    );
+    const linkedIncidents: LinkedIncidentSummary[] = incidentLinks
+      .map((l) => {
+        const target = store.incidents.find(
+          (i) => i.incident_id === l.target_incident_id
+        );
+        if (!target) return null;
+        return {
+          incident_id: target.incident_id,
+          reference_code: target.reference_code,
+          category: target.category,
+          priority: target.priority,
+          status: target.status,
+          zone_id: target.zone_id,
+          zone_name: zonesById.get(target.zone_id)?.name ?? target.zone_id,
+          summary: target.summary,
+          relationship_type: l.relationship_type,
+          created_at: l.created_at,
+          created_by: l.created_by,
+          ...(l.note ? { note: l.note } : {}),
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null);
+
+    const separatedIds = new Set(
+      store.separated_incidents
+        .filter((s) => s.incident_id === incident.incident_id)
+        .map((s) => s.target_incident_id)
+    );
+    const excludedIds = new Set<string>([
+      ...linkedIncidents.map((l) => l.incident_id),
+      ...separatedIds,
+    ]);
+    const reportsById = new Map(
+      store.reports
+        .filter((r) => r.event_id === incident.event_id)
+        .map((r) => [r.report_id, r])
+    );
+    const primaryReport = reportsById.get(incident.primary_report_id);
+    const relatedCandidates = findRelatedIncidentCandidates({
+      targetIncident: incident,
+      targetText: primaryReport?.original_text ?? incident.summary,
+      eventIncidents: store.incidents.filter(
+        (i) => i.event_id === incident.event_id
+      ),
+      reportsById,
+      zonesById,
+      excludedIncidentIds: excludedIds,
+    });
+
     const { reporter_reference_hash: _omitIncHash, ...safeIncident } = incident;
     return {
       incident: safeIncident,
@@ -604,6 +726,8 @@ export class LocalFileRepository implements FestiveSafeRepository {
       history,
       assignments,
       ai_analysis: aiAnalysis,
+      linked_incidents: linkedIncidents,
+      related_candidates: relatedCandidates,
     };
   }
 
@@ -829,6 +953,13 @@ export class LocalFileRepository implements FestiveSafeRepository {
       .sort((a, b) => a.name.localeCompare(b.name));
   }
 
+  async getResponder(responderId: string): Promise<ResponderRecord | null> {
+    const store = this.readStore();
+    return (
+      store.responders.find((r) => r.responder_id === responderId) ?? null
+    );
+  }
+
   async createResponder(
     eventId: string,
     input: CreateResponderInput
@@ -1044,6 +1175,7 @@ export class LocalFileRepository implements FestiveSafeRepository {
       (i) => i.incident_id === assignment.incident_id
     );
     if (!incident) return null;
+    const evt = store.events.find((e) => e.event_id === incident.event_id);
     const zone =
       store.zones.find(
         (z) => z.event_id === incident.event_id && z.zone_id === incident.zone_id
@@ -1055,6 +1187,7 @@ export class LocalFileRepository implements FestiveSafeRepository {
     return {
       assignment,
       is_overdue: isAssignmentOverdue(assignment),
+      event_name: evt?.name ?? "Event",
       incident: safeIncident,
       zone,
       original_description: primaryReport?.original_text ?? incident.summary,
@@ -1454,6 +1587,11 @@ export class LocalFileRepository implements FestiveSafeRepository {
     }
   }
 
+  async listEventAiAnalyses(eventId: string): Promise<AiAnalysisRecord[]> {
+    const store = this.readStore();
+    return store.ai_analyses.filter((a) => a.event_id === eventId);
+  }
+
   async saveAiAnalysis(
     record: AiAnalysisRecord,
     retryActor?: { actor_id: string; actor_mode: "local_dev" | "cognito" }
@@ -1580,6 +1718,263 @@ export class LocalFileRepository implements FestiveSafeRepository {
 
     this.writeStore(store);
     return this.buildIncidentDetail(store, updatedIncident);
+  }
+
+  async linkOrSeparateIncidents(
+    input: LinkIncidentInput
+  ): Promise<IncidentDetail | null> {
+    const store = this.readStore();
+    const incIdx = store.incidents.findIndex(
+      (i) => i.incident_id === input.incident_id
+    );
+    if (incIdx === -1) return null;
+
+    const incident = store.incidents[incIdx]!;
+    if (incident.version !== input.expected_version) {
+      throw new VersionConflictError();
+    }
+
+    if (input.target_incident_id === input.incident_id) {
+      throw new DomainRuleError(
+        "SELF_LINK_NOT_ALLOWED",
+        "An incident cannot be linked to itself"
+      );
+    }
+
+    const target = store.incidents.find(
+      (i) => i.incident_id === input.target_incident_id
+    );
+    if (!target) {
+      throw new DomainRuleError(
+        "TARGET_INCIDENT_NOT_FOUND",
+        "Target incident not found"
+      );
+    }
+    if (target.event_id !== incident.event_id) {
+      throw new DomainRuleError(
+        "CROSS_EVENT_LINK_FORBIDDEN",
+        "Cannot link incidents from different events"
+      );
+    }
+
+    const now = new Date().toISOString();
+
+    if (input.relationship_type === "SEPARATE") {
+      const alreadySeparated = store.separated_incidents.some(
+        (s) =>
+          s.incident_id === incident.incident_id &&
+          s.target_incident_id === target.incident_id
+      );
+      const hadLink = store.incident_links.some(
+        (l) =>
+          l.incident_id === incident.incident_id &&
+          l.target_incident_id === target.incident_id
+      );
+      if (alreadySeparated && !hadLink) {
+        throw new DomainRuleError(
+          "ALREADY_SEPARATED",
+          "These incidents are already marked as separate"
+        );
+      }
+
+      store.incident_links = store.incident_links.filter(
+        (l) =>
+          !(
+            (l.incident_id === incident.incident_id &&
+              l.target_incident_id === target.incident_id) ||
+            (l.incident_id === target.incident_id &&
+              l.target_incident_id === incident.incident_id)
+          )
+      );
+      store.links = store.links.filter(
+        (l) =>
+          !(
+            l.incident_id === incident.incident_id &&
+            l.report_id === target.primary_report_id &&
+            l.relationship_type !== "PRIMARY"
+          ) &&
+          !(
+            l.incident_id === target.incident_id &&
+            l.report_id === incident.primary_report_id &&
+            l.relationship_type !== "PRIMARY"
+          )
+      );
+      if (!alreadySeparated) {
+        store.separated_incidents.push(
+          {
+            incident_id: incident.incident_id,
+            target_incident_id: target.incident_id,
+            event_id: incident.event_id,
+            created_by: input.actor_id,
+            created_at: now,
+            ...(input.note ? { note: input.note } : {}),
+          },
+          {
+            incident_id: target.incident_id,
+            target_incident_id: incident.incident_id,
+            event_id: incident.event_id,
+            created_by: input.actor_id,
+            created_at: now,
+            ...(input.note ? { note: input.note } : {}),
+          }
+        );
+      }
+
+      const updatedIncident: IncidentRecord = {
+        ...incident,
+        updated_at: now,
+        version: incident.version + 1,
+      };
+      store.incidents[incIdx] = updatedIncident;
+      store.history.push({
+        history_id: `hist_${randomUUID().slice(0, 12)}`,
+        incident_id: incident.incident_id,
+        event_id: incident.event_id,
+        previous_status: incident.status,
+        new_status: incident.status,
+        previous_value: target.reference_code,
+        new_value: "SEPARATE",
+        action: "INCIDENT_MARKED_SEPARATE",
+        actor_id: input.actor_id,
+        actor_role: "COORDINATOR",
+        actor_mode: input.actor_mode,
+        timestamp: now,
+        note:
+          input.note ??
+          `Marked ${target.reference_code} (${target.incident_id}) as separate`,
+      });
+      this.writeStore(store);
+      return this.buildIncidentDetail(store, updatedIncident);
+    }
+
+    const existingLinkIdx = store.incident_links.findIndex(
+      (l) =>
+        l.incident_id === incident.incident_id &&
+        l.target_incident_id === target.incident_id
+    );
+    if (
+      existingLinkIdx !== -1 &&
+      store.incident_links[existingLinkIdx]!.relationship_type ===
+        input.relationship_type
+    ) {
+      throw new DomainRuleError(
+        "DUPLICATE_LINK",
+        `Incident is already linked to ${target.reference_code} as ${input.relationship_type}`
+      );
+    }
+
+    store.separated_incidents = store.separated_incidents.filter(
+      (s) =>
+        !(
+          (s.incident_id === incident.incident_id &&
+            s.target_incident_id === target.incident_id) ||
+          (s.incident_id === target.incident_id &&
+            s.target_incident_id === incident.incident_id)
+        )
+    );
+    store.incident_links = store.incident_links.filter(
+      (l) =>
+        !(
+          (l.incident_id === incident.incident_id &&
+            l.target_incident_id === target.incident_id) ||
+          (l.incident_id === target.incident_id &&
+            l.target_incident_id === incident.incident_id)
+        )
+    );
+
+    store.incident_links.push(
+      {
+        incident_id: incident.incident_id,
+        target_incident_id: target.incident_id,
+        event_id: incident.event_id,
+        relationship_type: input.relationship_type,
+        created_by: input.actor_id,
+        created_at: now,
+        ...(input.note ? { note: input.note } : {}),
+      },
+      {
+        incident_id: target.incident_id,
+        target_incident_id: incident.incident_id,
+        event_id: incident.event_id,
+        relationship_type: input.relationship_type,
+        created_by: input.actor_id,
+        created_at: now,
+        ...(input.note ? { note: input.note } : {}),
+      }
+    );
+
+    if (
+      !store.links.some(
+        (l) =>
+          l.incident_id === incident.incident_id &&
+          l.report_id === target.primary_report_id
+      )
+    ) {
+      store.links.push({
+        incident_id: incident.incident_id,
+        report_id: target.primary_report_id,
+        relationship_type: input.relationship_type,
+        created_at: now,
+      });
+    }
+
+    const updatedIncident: IncidentRecord = {
+      ...incident,
+      updated_at: now,
+      version: incident.version + 1,
+    };
+    store.incidents[incIdx] = updatedIncident;
+
+    const action =
+      input.relationship_type === "DUPLICATE"
+        ? "INCIDENT_CONFIRMED_DUPLICATE"
+        : "INCIDENT_LINKED_RELATED";
+
+    store.history.push({
+      history_id: `hist_${randomUUID().slice(0, 12)}`,
+      incident_id: incident.incident_id,
+      event_id: incident.event_id,
+      previous_status: incident.status,
+      new_status: incident.status,
+      previous_value: target.reference_code,
+      new_value: input.relationship_type,
+      action,
+      actor_id: input.actor_id,
+      actor_role: "COORDINATOR",
+      actor_mode: input.actor_mode,
+      timestamp: now,
+      note:
+        input.note ??
+        `Linked ${target.reference_code} (${target.incident_id}) as ${input.relationship_type}`,
+    });
+
+    this.writeStore(store);
+    return this.buildIncidentDetail(store, updatedIncident);
+  }
+
+  async findUserProfileByCognitoSub(
+    cognitoSub: string
+  ): Promise<UserProfileRecord | null> {
+    const store = this.readStore();
+    return (
+      store.user_profiles.find((u) => u.cognito_subject === cognitoSub) ?? null
+    );
+  }
+
+  async upsertUserProfile(
+    profile: UserProfileRecord
+  ): Promise<UserProfileRecord> {
+    const store = this.readStore();
+    const idx = store.user_profiles.findIndex(
+      (u) => u.user_id === profile.user_id
+    );
+    if (idx === -1) {
+      store.user_profiles.push(profile);
+    } else {
+      store.user_profiles[idx] = profile;
+    }
+    this.writeStore(store);
+    return profile;
   }
 
   async getPublicStatus(

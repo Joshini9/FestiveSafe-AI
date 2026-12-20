@@ -93,6 +93,7 @@ export interface ReportRecord {
   anonymous: boolean;
   consent_acknowledged: boolean;
   media_keys: string[];
+  client_submission_id?: string;
   server_received_at: string;
   submission_status: "RECEIVED";
   reference_code: string;
@@ -161,6 +162,71 @@ export interface ReportIncidentLink {
   created_at: string;
 }
 
+export type IncidentLinkRelationship = "RELATED" | "DUPLICATE";
+export type IncidentLinkAction = IncidentLinkRelationship | "SEPARATE";
+
+export interface IncidentLinkRecord {
+  incident_id: string;
+  target_incident_id: string;
+  event_id: string;
+  relationship_type: IncidentLinkRelationship;
+  created_by: string;
+  created_at: string;
+  note?: string;
+}
+
+export interface SeparatedIncidentRecord {
+  incident_id: string;
+  target_incident_id: string;
+  event_id: string;
+  created_by: string;
+  created_at: string;
+  note?: string;
+}
+
+export interface LinkedIncidentSummary {
+  incident_id: string;
+  reference_code: string;
+  category: IncidentCategory;
+  priority: Priority;
+  status: IncidentStatus;
+  zone_id: string;
+  zone_name?: string;
+  summary: string;
+  relationship_type: IncidentLinkRelationship;
+  created_at: string;
+  created_by: string;
+  note?: string;
+}
+
+export interface RelatedIncidentCandidate {
+  incident_id: string;
+  reference_code: string;
+  category: IncidentCategory;
+  priority: Priority;
+  status: IncidentStatus;
+  zone_id: string;
+  zone_name?: string;
+  summary: string;
+  created_at: string;
+  score: number;
+  suggested_relationship: IncidentLinkRelationship;
+  reasons: string[];
+}
+
+export interface UserProfileRecord {
+  user_id: string;
+  cognito_subject: string;
+  email: string;
+  display_name: string;
+  role: "EVENT_ADMIN" | "COORDINATOR" | "RESPONDER";
+  assigned_event_ids: string[];
+  responder_id?: string;
+  status: "ACTIVE" | "DISABLED";
+  created_at: string;
+  updated_at: string;
+}
+
 export interface ReferenceLookupRecord {
   reference_hash: string;
   report_id: string;
@@ -202,9 +268,17 @@ export interface AssignmentRecord {
   review_note?: string;
 }
 
+export interface IncidentListItem extends Omit<IncidentRecord, "reporter_reference_hash"> {
+  zone_name: string;
+  ai_status: AiAnalysisStatus | "NONE";
+  ai_review_status?: AiReviewStatus;
+  ai_is_mock?: boolean;
+}
+
 export interface ResponderAssignmentView {
   assignment: AssignmentRecord;
   is_overdue: boolean;
+  event_name: string;
   incident: Omit<IncidentRecord, "reporter_reference_hash">;
   zone: ZoneRecord | null;
   original_description: string;
@@ -217,6 +291,9 @@ export interface AiStructuredSuggestion {
   suggested_category: IncidentCategory;
   summary: string;
   suggested_urgency: Priority;
+  confidence_score?: number;
+  recommended_attention?: string;
+  keywords?: string[];
   location_clues: string[];
   missing_information: string[];
   language_detected: string;
@@ -256,6 +333,9 @@ export interface IncidentDetail {
   history: IncidentHistoryRecord[];
   assignments: Array<AssignmentRecord & { is_overdue: boolean }>;
   ai_analysis: AiAnalysisRecord | null;
+  linked_incidents?: LinkedIncidentSummary[];
+  related_candidates?: RelatedIncidentCandidate[];
+  media_urls?: Record<string, string>;
 }
 
 export interface PublicQrValidationResult {

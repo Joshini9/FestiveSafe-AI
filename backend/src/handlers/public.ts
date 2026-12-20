@@ -56,7 +56,7 @@ export async function handler(
       }
 
       const evt = await repo.getEvent(payload.event_id);
-      if (!evt || evt.status === "ARCHIVED") {
+      if (!evt || evt.status !== "ACTIVE") {
         return errorResponse(
           404,
           "EVENT_UNAVAILABLE",
@@ -67,11 +67,18 @@ export async function handler(
       const allZones = await repo.listZones(evt.event_id);
       const activeZones = allZones.filter((z) => z.is_active);
 
-      const preselectedZone =
+      if (
         payload.zone_id &&
-        activeZones.some((z) => z.zone_id === payload.zone_id)
-          ? payload.zone_id
-          : null;
+        !activeZones.some((z) => z.zone_id === payload.zone_id)
+      ) {
+        return errorResponse(
+          404,
+          "ZONE_INACTIVE",
+          "This zone QR code is inactive or no longer available"
+        );
+      }
+
+      const preselectedZone = payload.zone_id ?? null;
 
       const result: PublicQrValidationResult = {
         valid: true,
@@ -100,7 +107,7 @@ export async function handler(
       if (!parsed.ok) return parsed.response;
 
       const evt = await repo.getEvent(parsed.data.event_id);
-      if (!evt || evt.status === "ARCHIVED") {
+      if (!evt || evt.status !== "ACTIVE") {
         return errorResponse(
           404,
           "EVENT_UNAVAILABLE",
@@ -153,12 +160,23 @@ export async function handler(
       }
 
       const evt = await repo.getEvent(qrPayload.event_id);
-      if (!evt || evt.status === "ARCHIVED") {
+      if (!evt || evt.status !== "ACTIVE") {
         return errorResponse(
           404,
           "EVENT_UNAVAILABLE",
           "This event is no longer accepting reports"
         );
+      }
+
+      if (qrPayload.zone_id) {
+        const qrZone = await repo.getZone(evt.event_id, qrPayload.zone_id);
+        if (!qrZone || !qrZone.is_active) {
+          return errorResponse(
+            400,
+            "ZONE_INACTIVE",
+            "This zone QR code is inactive or no longer available"
+          );
+        }
       }
 
       const zone = await repo.getZone(evt.event_id, parsed.data.zone_id);
@@ -170,10 +188,23 @@ export async function handler(
         );
       }
 
+      const expectedMediaPrefix = `evidence/${evt.event_id}/`;
+      if (
+        parsed.data.media_keys.some(
+          (k) => k.includes("..") || !k.startsWith(expectedMediaPrefix)
+        )
+      ) {
+        return errorResponse(
+          400,
+          "INVALID_MEDIA_KEY",
+          "Media keys must belong to the reported event"
+        );
+      }
+
       const referenceCode = generateReferenceCode();
       const referenceHash = hashReferenceCode(referenceCode);
 
-      const { report, incident } = await repo.createReportAndIncident({
+      const { report, incident, deduplicated } = await repo.createReportAndIncident({
         event_id: evt.event_id,
         zone_id: zone.zone_id,
         ...(qrPayload.zone_id ? { preselected_zone_id: qrPayload.zone_id } : {}),
@@ -182,60 +213,66 @@ export async function handler(
         anonymous: parsed.data.anonymous,
         consent_acknowledged: parsed.data.consent_acknowledged,
         media_keys: parsed.data.media_keys,
+        ...(parsed.data.client_submission_id
+          ? { client_submission_id: parsed.data.client_submission_id }
+          : {}),
         reference_code: referenceCode,
         reporter_reference_hash: referenceHash,
       });
 
-      // Run AI structuring in a non-blocking failure-isolated wrapper:
-      // AI must NEVER prevent or corrupt incident report submission.
-      try {
-        const aiResult = await getAnalysisService().analyzeIncident({
-          original_text: report.original_text,
-          reported_category: report.category,
-          zone_name: zone.name,
-          event_name: evt.name,
-        });
-        await repo.saveAiAnalysis({
-          analysis_id: `ai_${randomUUID().slice(0, 12)}`,
-          report_id: report.report_id,
-          incident_id: incident.incident_id,
-          event_id: evt.event_id,
-          status: aiResult.ok ? "COMPLETED" : "FAILED",
-          provider: aiResult.provider,
-          is_mock: aiResult.is_mock,
-          model_id: aiResult.model_id,
-          processed_at: aiResult.processed_at,
-          ...(aiResult.ok
-            ? { structured: aiResult.structured }
-            : { error_message: aiResult.error_message }),
-          review_status: "PENDING_REVIEW",
-        });
-      } catch (aiErr) {
-        console.error("Non-fatal AI analysis error:", aiErr);
-        await repo
-          .saveAiAnalysis({
+      if (!deduplicated) {
+        // Run AI structuring in a non-blocking failure-isolated wrapper:
+        // AI must NEVER prevent or corrupt incident report submission.
+        try {
+          const aiResult = await getAnalysisService().analyzeIncident({
+            original_text: report.original_text,
+            reported_category: report.category,
+            zone_name: zone.name,
+            event_name: evt.name,
+          });
+          await repo.saveAiAnalysis({
             analysis_id: `ai_${randomUUID().slice(0, 12)}`,
             report_id: report.report_id,
             incident_id: incident.incident_id,
             event_id: evt.event_id,
-            status: "FAILED",
-            provider: "mock",
-            is_mock: true,
-            model_id: "unavailable",
-            processed_at: new Date().toISOString(),
-            error_message: "AI service unavailable during submission",
+            status: aiResult.ok ? "COMPLETED" : "FAILED",
+            provider: aiResult.provider,
+            is_mock: aiResult.is_mock,
+            model_id: aiResult.model_id,
+            processed_at: aiResult.processed_at,
+            ...(aiResult.ok
+              ? { structured: aiResult.structured }
+              : { error_message: aiResult.error_message }),
             review_status: "PENDING_REVIEW",
-          })
-          .catch(() => {});
+          });
+        } catch (aiErr) {
+          console.error("Non-fatal AI analysis error:", aiErr);
+          await repo
+            .saveAiAnalysis({
+              analysis_id: `ai_${randomUUID().slice(0, 12)}`,
+              report_id: report.report_id,
+              incident_id: incident.incident_id,
+              event_id: evt.event_id,
+              status: "FAILED",
+              provider: "mock",
+              is_mock: true,
+              model_id: "unavailable",
+              processed_at: new Date().toISOString(),
+              error_message: "AI service unavailable during submission",
+              review_status: "PENDING_REVIEW",
+            })
+            .catch(() => {});
+        }
       }
 
       // Return ONLY public confirmation fields — never expose internal IDs or AI data
-      return jsonResponse(201, {
+      return jsonResponse(deduplicated ? 200 : 201, {
         reference_code: report.reference_code,
         server_received_at: report.server_received_at,
         event_name: evt.name,
         zone_name: zone.name,
         public_status: "Received",
+        ...(deduplicated ? { deduplicated: true } : {}),
       });
     }
 

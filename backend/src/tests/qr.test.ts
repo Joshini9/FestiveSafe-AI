@@ -21,4 +21,11 @@ describe("QR Token signing & verification", () => {
     expect(verifyQrToken("")).toBeNull();
     expect(verifyQrToken("not-a-token")).toBeNull();
   });
+
+  it("rejects expired QR tokens", () => {
+    const token = createQrToken("evt_123", "zone_abc", 60);
+    const nowSec = Math.floor(Date.now() / 1000);
+    expect(verifyQrToken(token, nowSec + 10)).not.toBeNull();
+    expect(verifyQrToken(token, nowSec + 120)).toBeNull();
+  });
 });

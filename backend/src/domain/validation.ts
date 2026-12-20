@@ -51,6 +51,10 @@ export const updateZoneSchema = createZoneSchema.partial().refine(
   { message: "At least one field must be provided to update" }
 );
 
+export const grantEventMemberSchema = z.object({
+  user_id: z.string().trim().min(1).max(64),
+});
+
 export const generateQrSchema = z.object({
   zone_id: z.string().trim().min(1).max(64).optional(),
 });
@@ -88,14 +92,17 @@ export const submitPublicReportSchema = z.object({
         .min(3)
         .max(256)
         .regex(/^[a-zA-Z0-9/_\-.]+$/, "Invalid media key format")
+        .refine((k) => !k.includes(".."), "Invalid media key path")
     )
     .max(3, "At most 3 photographs can be attached")
     .default([]),
+  client_submission_id: z.string().trim().min(8).max(64).optional(),
 });
 
 export const listIncidentsQuerySchema = z.object({
   status: z.enum(INCIDENT_STATUSES).optional(),
   category: z.enum(INCIDENT_CATEGORIES).optional(),
+  priority: z.enum(PRIORITIES).optional(),
   zone_id: z.string().trim().max(64).optional(),
   search: z.string().trim().max(100).optional(),
 });
@@ -192,6 +199,9 @@ export const aiStructuredOutputSchema = z.object({
   suggested_category: z.enum(INCIDENT_CATEGORIES),
   summary: z.string().trim().min(5).max(300),
   suggested_urgency: z.enum(PRIORITIES),
+  confidence_score: z.number().min(0).max(1).optional(),
+  recommended_attention: z.string().trim().min(3).max(240).optional(),
+  keywords: z.array(z.string().trim().min(1).max(40)).max(8).optional(),
   location_clues: z.array(z.string().trim().min(1).max(120)).max(5),
   missing_information: z.array(z.string().trim().min(1).max(160)).max(5),
   language_detected: z.string().trim().min(2).max(40),
@@ -204,5 +214,12 @@ export const reviewAiAnalysisSchema = z.object({
   expected_version: z.number().int().positive(),
   category: z.enum(INCIDENT_CATEGORIES).optional(),
   priority: z.enum(PRIORITIES).optional(),
+  note: z.string().trim().max(500).optional(),
+});
+
+export const linkIncidentSchema = z.object({
+  target_incident_id: z.string().trim().min(1, "Target incident ID is required").max(64),
+  relationship_type: z.enum(["RELATED", "DUPLICATE", "SEPARATE"]),
+  expected_version: z.number().int().positive(),
   note: z.string().trim().max(500).optional(),
 });

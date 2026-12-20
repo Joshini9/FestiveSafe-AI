@@ -100,11 +100,14 @@ export async function handler(
         requireRole(auth, ["EVENT_ADMIN", "COORDINATOR"]);
       }
 
-      const assignments = await repo.listResponderAssignments(responderId);
+      const [assignments, responder] = await Promise.all([
+        repo.listResponderAssignments(responderId),
+        repo.getResponder(responderId),
+      ]);
       const scoped = assignments.filter((a) =>
         auth.assigned_event_ids.includes(a.incident.event_id)
       );
-      return jsonResponse(200, { assignments: scoped });
+      return jsonResponse(200, { responder, assignments: scoped });
     }
 
     // POST /assignments/{assignmentId}/acknowledge — RESPONDER (own assignment only)

@@ -71,6 +71,7 @@ export interface ZoneRecord {
   name: string;
   description: string;
   zone_type: ZoneType;
+  map_position?: { x: number; y: number };
   is_active: boolean;
   created_at: string;
   updated_at: string;
@@ -107,6 +108,7 @@ export interface PublicReportConfirmation {
   event_name: string;
   zone_name: string;
   public_status: string;
+  deduplicated?: boolean;
 }
 
 export interface PublicStatusResult {
@@ -130,6 +132,9 @@ export interface IncidentListItem {
   created_at: string;
   updated_at: string;
   version: number;
+  ai_status?: "PENDING" | "COMPLETED" | "FAILED" | "NONE";
+  ai_review_status?: "PENDING_REVIEW" | "ACCEPTED" | "MODIFIED" | "REJECTED";
+  ai_is_mock?: boolean;
 }
 
 export interface CoordinatorNoteRecord {
@@ -203,6 +208,7 @@ export interface AssignmentRecord {
 export interface ResponderAssignmentView {
   assignment: AssignmentRecord;
   is_overdue: boolean;
+  event_name?: string;
   incident: Omit<IncidentListItem, "zone_name">;
   zone: ZoneRecord | null;
   original_description: string;
@@ -212,6 +218,9 @@ export interface AiStructuredSuggestion {
   suggested_category: IncidentCategory;
   summary: string;
   suggested_urgency: Priority;
+  confidence_score?: number;
+  recommended_attention?: string;
+  keywords?: string[];
   location_clues: string[];
   missing_information: string[];
   language_detected: string;
@@ -235,6 +244,39 @@ export interface AiAnalysisRecord {
   reviewed_by?: string;
   reviewed_at?: string;
   review_note?: string;
+}
+
+export type IncidentLinkRelationship = "RELATED" | "DUPLICATE";
+export type IncidentLinkAction = IncidentLinkRelationship | "SEPARATE";
+
+export interface LinkedIncidentSummary {
+  incident_id: string;
+  reference_code: string;
+  category: IncidentCategory;
+  priority: Priority;
+  status: IncidentStatus;
+  zone_id: string;
+  zone_name?: string;
+  summary: string;
+  relationship_type: IncidentLinkRelationship;
+  created_at: string;
+  created_by: string;
+  note?: string;
+}
+
+export interface RelatedIncidentCandidate {
+  incident_id: string;
+  reference_code: string;
+  category: IncidentCategory;
+  priority: Priority;
+  status: IncidentStatus;
+  zone_id: string;
+  zone_name?: string;
+  summary: string;
+  created_at: string;
+  score: number;
+  suggested_relationship: IncidentLinkRelationship;
+  reasons: string[];
 }
 
 export interface IncidentDetail {
@@ -263,7 +305,18 @@ export interface IncidentDetail {
   history: IncidentHistoryRecord[];
   assignments: Array<AssignmentRecord & { is_overdue: boolean }>;
   ai_analysis: AiAnalysisRecord | null;
+  linked_incidents?: LinkedIncidentSummary[];
+  related_candidates?: RelatedIncidentCandidate[];
+  media_urls?: Record<string, string>;
   allowed_next_statuses: IncidentStatus[];
+}
+
+export interface EventMemberOption {
+  user_id: string;
+  email: string;
+  display_name: string;
+  role: AuthenticatedRole;
+  has_access: boolean;
 }
 
 export interface HealthResponse {

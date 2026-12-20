@@ -1,12 +1,24 @@
 @import "tailwindcss";
 
 :root {
-  --background: #f8fafc;
-  --foreground: #0f172a;
+  --fs-aubergine: #24142F;
+  --fs-charcoal: #191820;
+  --fs-ivory: #FFF8ED;
+  --fs-saffron: #F5A623;
+  --fs-amber: #D98216;
+  --fs-coral: #E65C52;
+  --fs-emerald: #16866A;
+  --fs-lavender: #B9A5D8;
+  --fs-secondary: #756B78;
 }
 
 body {
-  background: var(--background);
-  color: var(--foreground);
+  background: var(--fs-ivory);
+  color: var(--fs-charcoal);
   font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+}
+
+::selection {
+  background-color: #F5A623;
+  color: #191820;
 }

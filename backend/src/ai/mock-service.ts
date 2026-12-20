@@ -74,6 +74,12 @@ export class LocalMockIncidentAnalysisService
         ? "HIGH"
         : "LOW";
       confidenceBand = "MEDIUM";
+    } else if (/\b(lost|missing|child|wallet|bag|phone|separated)\b/.test(lower)) {
+      suggestedCategory = "LOST_ITEM";
+      suggestedUrgency = /\b(child|kid|elderly|minor)\b/.test(lower)
+        ? "HIGH"
+        : "LOW";
+      confidenceBand = "MEDIUM";
     }
 
     const clues: string[] = [];
@@ -96,6 +102,28 @@ export class LocalMockIncidentAnalysisService
       missing.push("Visual confirmation from nearest zone marshall");
     }
 
+    const keywordCandidates = (
+      lower.match(
+        /\b(faint|fainted|injured|injury|bleeding|medical|unconscious|twisted|ambulance|breath|crowd|crush|bottleneck|stampede|overcrowded|packed|pushing|blocked|exit|barricade|locked|obstruction|fight|weapon|suspicious|theft|harass|security|light|power|cable|spark|water|toilet|broken|lost|missing|child|wallet|bag|phone|gate|stage)\b/g
+      ) ?? []
+    ).filter((v, idx, arr) => arr.indexOf(v) === idx);
+    const keywords =
+      keywordCandidates.length > 0
+        ? keywordCandidates.slice(0, 6)
+        : [suggestedCategory.toLowerCase()];
+
+    const confidenceScore =
+      confidenceBand === "HIGH" ? 0.88 : confidenceBand === "MEDIUM" ? 0.72 : 0.48;
+
+    const recommendedAttention =
+      suggestedUrgency === "CRITICAL"
+        ? "Immediate coordinator verification and nearest responder dispatch; advise calling 112 if life-threatening."
+        : suggestedUrgency === "HIGH"
+          ? "Prioritize coordinator review and assign an available zone responder."
+          : suggestedUrgency === "MEDIUM"
+            ? "Verify zone details and assign responder when available."
+            : "Log for routine zone check by facility or volunteer staff.";
+
     const trimmed = input.original_text.trim();
     const summary =
       trimmed.length > 140 ? `${trimmed.slice(0, 137)}...` : trimmed;
@@ -104,6 +132,9 @@ export class LocalMockIncidentAnalysisService
       suggested_category: suggestedCategory,
       summary,
       suggested_urgency: suggestedUrgency,
+      confidence_score: confidenceScore,
+      recommended_attention: recommendedAttention,
+      keywords,
       location_clues: clues.slice(0, 5),
       missing_information: missing.slice(0, 5),
       language_detected: "en",

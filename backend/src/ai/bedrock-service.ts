@@ -22,10 +22,13 @@ Return ONLY valid JSON matching these exact keys:
 - suggested_category: one of MEDICAL, CROWDING, BLOCKED_ROUTE, SECURITY, FACILITY, LOST_ITEM, OTHER
 - summary: concise neutral summary under 250 characters
 - suggested_urgency: one of LOW, MEDIUM, HIGH, CRITICAL
+- confidence_score: number between 0 and 1 (e.g. 0.85)
+- confidence_band: one of LOW, MEDIUM, HIGH
+- recommended_attention: brief 1-sentence suggested coordinator next step
+- keywords: array of up to 6 short relevant keywords
 - location_clues: array of up to 5 short location phrases mentioned in the report
 - missing_information: array of up to 5 helpful follow-up details missing from the report
 - language_detected: ISO code or language name (e.g. "en", "hi")
-- confidence_band: one of LOW, MEDIUM, HIGH
 - explanation: brief 1-sentence reason for your suggested category and urgency`;
 
 function stripMarkdownFences(raw: string): string {

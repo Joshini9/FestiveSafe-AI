@@ -4,6 +4,7 @@
   "private": true,
   "scripts": {
     "build": "tsc",
+    "build:lambda": "node scripts/bundle-lambdas.mjs",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "dev": "tsc && node dist/dev-server.js"

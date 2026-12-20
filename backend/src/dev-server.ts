@@ -117,7 +117,7 @@ const server = http.createServer(async (req, res) => {
     const encodedKey = urlObj.pathname.slice("/local-uploads/".length);
     const safeKey = decodeURIComponent(encodedKey).replace(/[^a-zA-Z0-9/_\-.]/g, "");
     const targetPath = path.resolve(LOCAL_UPLOADS_DIR, safeKey);
-    if (!targetPath.startsWith(LOCAL_UPLOADS_DIR)) {
+    if (!targetPath.startsWith(LOCAL_UPLOADS_DIR + path.sep)) {
       res.writeHead(400);
       res.end("Invalid key");
       return;

@@ -1,6 +1,7 @@
 import type {
   ActorRole,
   AuthUser,
+  EventMemberOption,
   EventRecord,
   EventStatus,
   GeneratedQrResponse,
@@ -8,6 +9,7 @@ import type {
   IncidentCategory,
   IncidentDetail,
   IncidentHistoryRecord,
+  IncidentLinkAction,
   IncidentListItem,
   IncidentStatus,
   LocalDevUserOption,
@@ -144,6 +146,76 @@ export async function loginLocalUser(userId: string): Promise<{
   );
 }
 
+export async function loginCognitoUser(
+  email: string,
+  password: string
+): Promise<string> {
+  const clientId = process.env.NEXT_PUBLIC_COGNITO_CLIENT_ID;
+  const region = process.env.NEXT_PUBLIC_COGNITO_REGION || "ap-south-1";
+  if (!clientId) {
+    throw new ApiError(
+      400,
+      "COGNITO_NOT_CONFIGURED",
+      "Cognito Client ID is not configured in this environment."
+    );
+  }
+  let res: Response;
+  try {
+    res = await fetch(
+      `https://cognito-idp.${region}.amazonaws.com/`,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/x-amz-json-1.1",
+          "x-amz-target": "AWSCognitoIdentityProviderService.InitiateAuth",
+        },
+        body: JSON.stringify({
+          AuthFlow: "USER_PASSWORD_AUTH",
+          ClientId: clientId,
+          AuthParameters: {
+            USERNAME: email.trim(),
+            PASSWORD: password,
+          },
+        }),
+      }
+    );
+  } catch {
+    throw new ApiError(
+      0,
+      "COGNITO_NETWORK_ERROR",
+      "Unable to reach Amazon Cognito authentication service."
+    );
+  }
+  const data = (await res.json().catch(() => ({}))) as {
+    AuthenticationResult?: { AccessToken?: string };
+    ChallengeName?: string;
+    message?: string;
+  };
+  if (!res.ok) {
+    throw new ApiError(
+      res.status,
+      "COGNITO_AUTH_FAILED",
+      data.message || "Invalid email or password"
+    );
+  }
+  if (data.ChallengeName) {
+    throw new ApiError(
+      400,
+      "COGNITO_CHALLENGE_REQUIRED",
+      `Cognito requires challenge completion (${data.ChallengeName}). Please complete setup via AWS Cognito.`
+    );
+  }
+  const accessToken = data.AuthenticationResult?.AccessToken;
+  if (!accessToken) {
+    throw new ApiError(
+      500,
+      "MISSING_ACCESS_TOKEN",
+      "Cognito did not return an access token."
+    );
+  }
+  return accessToken;
+}
+
 export async function listEvents(): Promise<EventRecord[]> {
   const res = await request<{ events: EventRecord[] }>("/events");
   return res.events;
@@ -179,6 +251,47 @@ export async function updateEventStatus(
   return res.event;
 }
 
+export async function updateEvent(
+  eventId: string,
+  input: Partial<{
+    name: string;
+    description: string;
+    venue: string;
+    start_at: string;
+    end_at: string;
+    timezone: string;
+    status: EventStatus;
+  }>
+): Promise<EventRecord> {
+  const res = await request<{ event: EventRecord }>(
+    `/events/${encodeURIComponent(eventId)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(input),
+    }
+  );
+  return res.event;
+}
+
+export async function listEventMembers(
+  eventId: string
+): Promise<EventMemberOption[]> {
+  const res = await request<{ members: EventMemberOption[] }>(
+    `/events/${encodeURIComponent(eventId)}/members`
+  );
+  return res.members;
+}
+
+export async function grantEventMember(
+  eventId: string,
+  userId: string
+): Promise<void> {
+  await request(`/events/${encodeURIComponent(eventId)}/members`, {
+    method: "POST",
+    body: JSON.stringify({ user_id: userId }),
+  });
+}
+
 export async function listZones(eventId: string): Promise<ZoneRecord[]> {
   const res = await request<{ zones: ZoneRecord[] }>(
     `/events/${encodeURIComponent(eventId)}/zones`
@@ -192,6 +305,7 @@ export async function createZone(
     name: string;
     description: string;
     zone_type: ZoneType;
+    map_position?: { x: number; y: number };
     is_active: boolean;
   }
 ): Promise<ZoneRecord> {
@@ -220,6 +334,27 @@ export async function toggleZoneActive(
   return res.zone;
 }
 
+export async function updateZone(
+  eventId: string,
+  zoneId: string,
+  input: Partial<{
+    name: string;
+    description: string;
+    zone_type: ZoneType;
+    map_position: { x: number; y: number };
+    is_active: boolean;
+  }>
+): Promise<ZoneRecord> {
+  const res = await request<{ zone: ZoneRecord }>(
+    `/events/${encodeURIComponent(eventId)}/zones/${encodeURIComponent(zoneId)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(input),
+    }
+  );
+  return res.zone;
+}
+
 export async function generateQr(
   eventId: string,
   zoneId?: string
@@ -237,7 +372,9 @@ export async function validateQrToken(
   token: string
 ): Promise<PublicQrValidationResult> {
   return request<PublicQrValidationResult>(
-    `/public/qr/${encodeURIComponent(token)}`
+    `/public/qr/${encodeURIComponent(token)}`,
+    undefined,
+    { skipAuth: true }
   );
 }
 
@@ -246,10 +383,14 @@ export async function requestUploadUrl(input: {
   content_type: "image/jpeg" | "image/png" | "image/webp";
   file_size_bytes: number;
 }): Promise<{ upload_url: string; media_key: string; expires_in_seconds: number }> {
-  return request("/public/reports/upload-url", {
-    method: "POST",
-    body: JSON.stringify(input),
-  });
+  return request(
+    "/public/reports/upload-url",
+    {
+      method: "POST",
+      body: JSON.stringify(input),
+    },
+    { skipAuth: true }
+  );
 }
 
 export async function uploadFileToPresignedUrl(
@@ -283,18 +424,25 @@ export async function submitPublicReport(input: {
   anonymous: boolean;
   consent_acknowledged: true;
   media_keys: string[];
+  client_submission_id?: string;
 }): Promise<PublicReportConfirmation> {
-  return request<PublicReportConfirmation>("/public/reports", {
-    method: "POST",
-    body: JSON.stringify(input),
-  });
+  return request<PublicReportConfirmation>(
+    "/public/reports",
+    {
+      method: "POST",
+      body: JSON.stringify(input),
+    },
+    { skipAuth: true }
+  );
 }
 
 export async function getPublicStatus(
   referenceCode: string
 ): Promise<PublicStatusResult> {
   return request<PublicStatusResult>(
-    `/public/status/${encodeURIComponent(referenceCode.trim())}`
+    `/public/status/${encodeURIComponent(referenceCode.trim())}`,
+    undefined,
+    { skipAuth: true }
   );
 }
 
@@ -303,6 +451,7 @@ export async function listIncidents(
   filters?: {
     status?: IncidentStatus;
     category?: IncidentCategory;
+    priority?: Priority;
     zone_id?: string;
     search?: string;
   }
@@ -313,6 +462,7 @@ export async function listIncidents(
   const params = new URLSearchParams();
   if (filters?.status) params.set("status", filters.status);
   if (filters?.category) params.set("category", filters.category);
+  if (filters?.priority) params.set("priority", filters.priority);
   if (filters?.zone_id) params.set("zone_id", filters.zone_id);
   if (filters?.search) params.set("search", filters.search);
   const qs = params.toString();
@@ -453,12 +603,25 @@ export async function reviewAssignmentCompletion(
   );
 }
 
+export async function getResponderDashboard(
+  responderId: string
+): Promise<{
+  responder: ResponderRecord | null;
+  assignments: ResponderAssignmentView[];
+}> {
+  return request<{
+    responder?: ResponderRecord | null;
+    assignments: ResponderAssignmentView[];
+  }>(`/responders/${encodeURIComponent(responderId)}/assignments`).then((r) => ({
+    responder: r.responder ?? null,
+    assignments: r.assignments,
+  }));
+}
+
 export async function listResponderAssignments(
   responderId: string
 ): Promise<ResponderAssignmentView[]> {
-  const res = await request<{ assignments: ResponderAssignmentView[] }>(
-    `/responders/${encodeURIComponent(responderId)}/assignments`
-  );
+  const res = await getResponderDashboard(responderId);
   return res.assignments;
 }
 
@@ -545,6 +708,24 @@ export async function retryAiAnalysis(
   return request<IncidentDetail>(
     `/incidents/${encodeURIComponent(incidentId)}/ai-retry`,
     { method: "POST" }
+  );
+}
+
+export async function linkOrSeparateIncident(
+  incidentId: string,
+  input: {
+    target_incident_id: string;
+    relationship_type: IncidentLinkAction;
+    expected_version: number;
+    note?: string;
+  }
+): Promise<IncidentDetail> {
+  return request<IncidentDetail>(
+    `/incidents/${encodeURIComponent(incidentId)}/links`,
+    {
+      method: "POST",
+      body: JSON.stringify(input),
+    }
   );
 }
 

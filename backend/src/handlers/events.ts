@@ -13,6 +13,7 @@ import {
   createEventSchema,
   createZoneSchema,
   generateQrSchema,
+  grantEventMemberSchema,
   updateEventSchema,
   updateZoneSchema,
 } from "../domain/validation.js";
@@ -57,6 +58,26 @@ export async function handler(
         created_by: auth.user_id,
       });
       await repo.grantEventAccessToUser(auth.user_id, created.event_id);
+      if (auth.auth_mode === "cognito") {
+        const existingProfile = await repo.findUserProfileByCognitoSub(auth.user_id);
+        const nowIso = new Date().toISOString();
+        await repo.upsertUserProfile({
+          user_id: existingProfile?.user_id ?? auth.user_id,
+          cognito_subject: auth.user_id,
+          email: existingProfile?.email ?? auth.email ?? "",
+          display_name: existingProfile?.display_name ?? auth.display_name,
+          role: existingProfile?.role ?? auth.role,
+          assigned_event_ids: Array.from(
+            new Set([...(existingProfile?.assigned_event_ids ?? []), created.event_id])
+          ),
+          ...(existingProfile?.responder_id ?? auth.responder_id
+            ? { responder_id: existingProfile?.responder_id ?? auth.responder_id }
+            : {}),
+          status: existingProfile?.status ?? "ACTIVE",
+          created_at: existingProfile?.created_at ?? nowIso,
+          updated_at: nowIso,
+        });
+      }
       return jsonResponse(201, { event: created });
     }
 
@@ -144,6 +165,13 @@ export async function handler(
         if (!zone) {
           return errorResponse(404, "ZONE_NOT_FOUND", "Zone not found for event");
         }
+        if (!zone.is_active) {
+          return errorResponse(
+            400,
+            "ZONE_INACTIVE",
+            "Cannot generate QR code for an inactive zone"
+          );
+        }
       }
 
       const token = createQrToken(eventId, parsed.data.zone_id);
@@ -153,6 +181,47 @@ export async function handler(
         event_id: eventId,
         zone_id: parsed.data.zone_id ?? null,
         report_url: `${appUrl.replace(/\/$/, "")}/report?qr=${encodeURIComponent(token)}`,
+      });
+    }
+
+    // GET /events/{eventId}/members — EVENT_ADMIN + event membership (local dev user access)
+    const membersMatch = rawPath.match(/^\/events\/([^/]+)\/members$/);
+    if (method === "GET" && membersMatch) {
+      requireRole(auth, ["EVENT_ADMIN"]);
+      const eventId = decodeURIComponent(membersMatch[1]!);
+      requireEventAccess(auth, eventId);
+      const users = await repo.listLocalUsers();
+      return jsonResponse(200, {
+        members: users.map((u) => ({
+          user_id: u.user_id,
+          email: u.email,
+          display_name: u.display_name,
+          role: u.role,
+          has_access: u.assigned_event_ids.includes(eventId),
+        })),
+      });
+    }
+
+    // POST /events/{eventId}/members — EVENT_ADMIN + event membership
+    if (method === "POST" && membersMatch) {
+      requireRole(auth, ["EVENT_ADMIN"]);
+      const eventId = decodeURIComponent(membersMatch[1]!);
+      requireEventAccess(auth, eventId);
+      const existingEvent = await repo.getEvent(eventId);
+      if (!existingEvent) {
+        return errorResponse(404, "EVENT_NOT_FOUND", "Event not found");
+      }
+      const parsed = parseAndValidateBody(event, grantEventMemberSchema);
+      if (!parsed.ok) return parsed.response;
+      const targetUser = await repo.getLocalUserById(parsed.data.user_id);
+      if (!targetUser) {
+        return errorResponse(404, "USER_NOT_FOUND", "User not found");
+      }
+      await repo.grantEventAccessToUser(targetUser.user_id, eventId);
+      return jsonResponse(200, {
+        granted: true,
+        event_id: eventId,
+        user_id: targetUser.user_id,
       });
     }
 

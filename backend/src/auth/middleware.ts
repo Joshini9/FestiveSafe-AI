@@ -39,7 +39,30 @@ export async function authenticateRequest(
       : "local_dev";
 
   if (authMode === "cognito") {
-    return verifyCognitoJwt(token);
+    const cognitoAuth = await verifyCognitoJwt(token);
+    const repo = getRepository();
+    const profile = await repo.findUserProfileByCognitoSub(cognitoAuth.user_id);
+    if (profile) {
+      if (profile.status === "DISABLED") {
+        throw new AuthError(403, "USER_DISABLED", "User account is disabled");
+      }
+      const mergedEvents = Array.from(
+        new Set([
+          ...cognitoAuth.assigned_event_ids,
+          ...profile.assigned_event_ids,
+        ])
+      );
+      return {
+        ...cognitoAuth,
+        email: cognitoAuth.email ?? profile.email,
+        display_name: profile.display_name || cognitoAuth.display_name,
+        assigned_event_ids: mergedEvents,
+        ...(cognitoAuth.responder_id || profile.responder_id
+          ? { responder_id: cognitoAuth.responder_id ?? profile.responder_id }
+          : {}),
+      };
+    }
+    return cognitoAuth;
   }
 
   // Local development authentication only (explicitly separated from Cognito)

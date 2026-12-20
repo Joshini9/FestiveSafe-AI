@@ -9,6 +9,7 @@ import {
 } from "@aws-sdk/lib-dynamodb";
 import { randomUUID } from "crypto";
 import { canTransitionStatus } from "../domain/lifecycle.js";
+import { findRelatedIncidentCandidates } from "../domain/similarity.js";
 import type { LocalUserRecord } from "../auth/types.js";
 import {
   PUBLIC_STATUS_LABELS,
@@ -18,12 +19,17 @@ import {
   type EventRecord,
   type IncidentDetail,
   type IncidentHistoryRecord,
+  type IncidentLinkRecord,
   type IncidentRecord,
+  type LinkedIncidentSummary,
   type PublicStatusResult,
+  type ReportIncidentLink,
   type ReportRecord,
   type ResponderAssignmentView,
   type ResponderRecord,
   type ResponderStatus,
+  type SeparatedIncidentRecord,
+  type UserProfileRecord,
   type ZoneRecord,
 } from "../domain/types.js";
 import {
@@ -39,6 +45,7 @@ import {
   type CreateResponderInput,
   type CreateZoneInput,
   type FestiveSafeRepository,
+  type LinkIncidentInput,
   type ListAuditFilters,
   type ListIncidentsFilters,
   type ReviewAiAnalysisInput,
@@ -58,15 +65,23 @@ export class DynamoDbRepository implements FestiveSafeRepository {
   private readonly docClient: DynamoDBDocumentClient;
   private readonly tableName: string;
 
-  constructor(tableName?: string, region?: string) {
+  constructor(
+    tableName?: string,
+    region?: string,
+    docClient?: DynamoDBDocumentClient
+  ) {
     this.tableName =
       tableName || process.env.DYNAMODB_TABLE_NAME || "festivesafe-dev-core";
-    const client = new DynamoDBClient({
-      region: region || process.env.AWS_REGION || "ap-south-1",
-    });
-    this.docClient = DynamoDBDocumentClient.from(client, {
-      marshallOptions: { removeUndefinedValues: true },
-    });
+    if (docClient) {
+      this.docClient = docClient;
+    } else {
+      const client = new DynamoDBClient({
+        region: region || process.env.AWS_REGION || "ap-south-1",
+      });
+      this.docClient = DynamoDBDocumentClient.from(client, {
+        marshallOptions: { removeUndefinedValues: true },
+      });
+    }
   }
 
   async listEvents(): Promise<EventRecord[]> {
@@ -244,6 +259,42 @@ export class DynamoDbRepository implements FestiveSafeRepository {
   async createReportAndIncident(
     input: CreateReportAndIncidentInput
   ): Promise<CreateReportAndIncidentResult> {
+    if (input.client_submission_id) {
+      const idemRes = await this.docClient.send(
+        new GetCommand({
+          TableName: this.tableName,
+          Key: {
+            PK: `IDEMPOTENCY#${input.event_id}#${input.client_submission_id}`,
+            SK: "META",
+          },
+        })
+      );
+      const existingMeta = idemRes.Item as
+        | { report_id?: string; incident_id?: string }
+        | undefined;
+      if (existingMeta?.incident_id) {
+        const detail = await this.getIncidentDetail(
+          input.event_id,
+          existingMeta.incident_id
+        );
+        const existingRaw = await this.getRawIncidentRecord(
+          input.event_id,
+          existingMeta.incident_id
+        );
+        if (detail && detail.reports[0] && existingRaw) {
+          return {
+            report: {
+              ...detail.reports[0],
+              reporter_reference_hash:
+                existingRaw.reporter_reference_hash ?? input.reporter_reference_hash,
+            },
+            incident: existingRaw,
+            deduplicated: true,
+          };
+        }
+      }
+    }
+
     const now = new Date().toISOString();
     const reportId = `rep_${randomUUID().slice(0, 12)}`;
     const incidentId = `inc_${randomUUID().slice(0, 12)}`;
@@ -260,6 +311,9 @@ export class DynamoDbRepository implements FestiveSafeRepository {
       anonymous: input.anonymous,
       consent_acknowledged: input.consent_acknowledged,
       media_keys: [...input.media_keys],
+      ...(input.client_submission_id
+        ? { client_submission_id: input.client_submission_id }
+        : {}),
       server_received_at: now,
       submission_status: "RECEIVED",
       reference_code: input.reference_code,
@@ -302,89 +356,110 @@ export class DynamoDbRepository implements FestiveSafeRepository {
       timestamp: now,
     };
 
+    const transactItems: NonNullable<
+      ConstructorParameters<typeof TransactWriteCommand>[0]["TransactItems"]
+    > = [
+      {
+        Put: {
+          TableName: this.tableName,
+          Item: {
+            PK: `EVENT#${input.event_id}`,
+            SK: `REPORT#${now}#${reportId}`,
+            entity_type: "REPORT",
+            ...report,
+          },
+          ConditionExpression: "attribute_not_exists(SK)",
+        },
+      },
+      {
+        Put: {
+          TableName: this.tableName,
+          Item: {
+            PK: `EVENT#${input.event_id}`,
+            SK: `INCIDENT#${incidentId}`,
+            GSI1PK: `EVENT#${input.event_id}#STATUS#${incident.status}`,
+            GSI1SK: `${now}#${incidentId}`,
+            entity_type: "INCIDENT",
+            ...incident,
+          },
+          ConditionExpression: "attribute_not_exists(SK)",
+        },
+      },
+      {
+        Put: {
+          TableName: this.tableName,
+          Item: {
+            PK: `INCIDENT#${incidentId}`,
+            SK: `LINK#REPORT#${reportId}`,
+            entity_type: "REPORT_INCIDENT_LINK",
+            incident_id: incidentId,
+            report_id: reportId,
+            event_id: input.event_id,
+            relationship_type: "PRIMARY",
+            created_at: now,
+          },
+        },
+      },
+      {
+        Put: {
+          TableName: this.tableName,
+          Item: {
+            PK: `INCIDENT#${incidentId}`,
+            SK: `HIST#${now}#${initialHistory.history_id}`,
+            entity_type: "INCIDENT_HISTORY",
+            ...initialHistory,
+          },
+        },
+      },
+      {
+        Put: {
+          TableName: this.tableName,
+          Item: {
+            PK: `EVENT#${input.event_id}`,
+            SK: `AUDIT#${now}#${initialHistory.history_id}`,
+            entity_type: "EVENT_AUDIT",
+            ...initialHistory,
+          },
+        },
+      },
+      {
+        Put: {
+          TableName: this.tableName,
+          Item: {
+            PK: `REF#${input.reporter_reference_hash}`,
+            SK: "META",
+            entity_type: "REFERENCE_LOOKUP",
+            reference_hash: input.reporter_reference_hash,
+            report_id: reportId,
+            event_id: input.event_id,
+            incident_id: incidentId,
+            public_status: PUBLIC_STATUS_LABELS.RECEIVED,
+            updated_at: now,
+          },
+        },
+      },
+    ];
+
+    if (input.client_submission_id) {
+      transactItems.push({
+        Put: {
+          TableName: this.tableName,
+          Item: {
+            PK: `IDEMPOTENCY#${input.event_id}#${input.client_submission_id}`,
+            SK: "META",
+            entity_type: "REPORT_IDEMPOTENCY",
+            report_id: reportId,
+            incident_id: incidentId,
+            created_at: now,
+          },
+          ConditionExpression: "attribute_not_exists(PK)",
+        },
+      });
+    }
+
     await this.docClient.send(
       new TransactWriteCommand({
-        TransactItems: [
-          {
-            Put: {
-              TableName: this.tableName,
-              Item: {
-                PK: `EVENT#${input.event_id}`,
-                SK: `REPORT#${now}#${reportId}`,
-                entity_type: "REPORT",
-                ...report,
-              },
-              ConditionExpression: "attribute_not_exists(SK)",
-            },
-          },
-          {
-            Put: {
-              TableName: this.tableName,
-              Item: {
-                PK: `EVENT#${input.event_id}`,
-                SK: `INCIDENT#${incidentId}`,
-                GSI1PK: `EVENT#${input.event_id}#STATUS#${incident.status}`,
-                GSI1SK: `${now}#${incidentId}`,
-                entity_type: "INCIDENT",
-                ...incident,
-              },
-              ConditionExpression: "attribute_not_exists(SK)",
-            },
-          },
-          {
-            Put: {
-              TableName: this.tableName,
-              Item: {
-                PK: `INCIDENT#${incidentId}`,
-                SK: `LINK#REPORT#${reportId}`,
-                entity_type: "REPORT_INCIDENT_LINK",
-                incident_id: incidentId,
-                report_id: reportId,
-                event_id: input.event_id,
-                relationship_type: "PRIMARY",
-                created_at: now,
-              },
-            },
-          },
-          {
-            Put: {
-              TableName: this.tableName,
-              Item: {
-                PK: `INCIDENT#${incidentId}`,
-                SK: `HIST#${now}#${initialHistory.history_id}`,
-                entity_type: "INCIDENT_HISTORY",
-                ...initialHistory,
-              },
-            },
-          },
-          {
-            Put: {
-              TableName: this.tableName,
-              Item: {
-                PK: `EVENT#${input.event_id}`,
-                SK: `AUDIT#${now}#${initialHistory.history_id}`,
-                entity_type: "EVENT_AUDIT",
-                ...initialHistory,
-              },
-            },
-          },
-          {
-            Put: {
-              TableName: this.tableName,
-              Item: {
-                PK: `REF#${input.reporter_reference_hash}`,
-                SK: "META",
-                entity_type: "REFERENCE_LOOKUP",
-                reference_hash: input.reporter_reference_hash,
-                report_id: reportId,
-                event_id: input.event_id,
-                incident_id: incidentId,
-                public_status: PUBLIC_STATUS_LABELS.RECEIVED,
-                updated_at: now,
-              },
-            },
-          },
-        ],
+        TransactItems: transactItems,
       })
     );
 
@@ -409,16 +484,68 @@ export class DynamoDbRepository implements FestiveSafeRepository {
     let items = (res.Items ?? []) as IncidentRecord[];
     if (filters?.status) items = items.filter((i) => i.status === filters.status);
     if (filters?.category) items = items.filter((i) => i.category === filters.category);
+    if (filters?.priority) items = items.filter((i) => i.priority === filters.priority);
     if (filters?.zone_id) items = items.filter((i) => i.zone_id === filters.zone_id);
     if (filters?.search) {
       const q = filters.search.toLowerCase();
-      items = items.filter(
-        (i) =>
-          i.summary.toLowerCase().includes(q) ||
-          i.reference_code.toLowerCase().includes(q)
+      const repRes = await this.docClient.send(
+        new QueryCommand({
+          TableName: this.tableName,
+          KeyConditionExpression: "PK = :pk AND begins_with(SK, :sk)",
+          ExpressionAttributeValues: {
+            ":pk": `EVENT#${eventId}`,
+            ":sk": "REPORT#",
+          },
+        })
       );
+      const reportsById = new Map(
+        ((repRes.Items ?? []) as ReportRecord[]).map((r) => [r.report_id, r])
+      );
+      items = items.filter((i) => {
+        if (
+          i.summary.toLowerCase().includes(q) ||
+          i.reference_code.toLowerCase().includes(q) ||
+          i.incident_id.toLowerCase().includes(q)
+        ) {
+          return true;
+        }
+        const primary = reportsById.get(i.primary_report_id);
+        return primary ? primary.original_text.toLowerCase().includes(q) : false;
+      });
     }
     return items.sort((a, b) => b.created_at.localeCompare(a.created_at));
+  }
+
+  private async getRawIncidentRecord(
+    eventId: string,
+    incidentId: string
+  ): Promise<IncidentRecord | null> {
+    const incRes = await this.docClient.send(
+      new GetCommand({
+        TableName: this.tableName,
+        Key: { PK: `EVENT#${eventId}`, SK: `INCIDENT#${incidentId}` },
+      })
+    );
+    return (incRes.Item as IncidentRecord | undefined) ?? null;
+  }
+
+  private async findRawIncidentRecord(
+    incidentId: string
+  ): Promise<IncidentRecord | null> {
+    const linkRes = await this.docClient.send(
+      new QueryCommand({
+        TableName: this.tableName,
+        KeyConditionExpression: "PK = :pk AND begins_with(SK, :sk)",
+        ExpressionAttributeValues: {
+          ":pk": `INCIDENT#${incidentId}`,
+          ":sk": "LINK#REPORT#",
+        },
+        Limit: 1,
+      })
+    );
+    const first = linkRes.Items?.[0] as { event_id?: string } | undefined;
+    if (!first?.event_id) return null;
+    return this.getRawIncidentRecord(first.event_id, incidentId);
   }
 
   async getIncidentDetail(
@@ -434,42 +561,73 @@ export class DynamoDbRepository implements FestiveSafeRepository {
     const incident = incRes.Item as IncidentRecord | undefined;
     if (!incident) return null;
 
-    const zone = await this.getZone(eventId, incident.zone_id);
-    const repRes = await this.docClient.send(
-      new QueryCommand({
-        TableName: this.tableName,
-        KeyConditionExpression: "PK = :pk AND begins_with(SK, :sk)",
-        ExpressionAttributeValues: {
-          ":pk": `EVENT#${eventId}`,
-          ":sk": "REPORT#",
-        },
-      })
-    );
+    const [zone, repRes, incItemsRes, eventIncidents, eventZones] =
+      await Promise.all([
+        this.getZone(eventId, incident.zone_id),
+        this.docClient.send(
+          new QueryCommand({
+            TableName: this.tableName,
+            KeyConditionExpression: "PK = :pk AND begins_with(SK, :sk)",
+            ExpressionAttributeValues: {
+              ":pk": `EVENT#${eventId}`,
+              ":sk": "REPORT#",
+            },
+          })
+        ),
+        this.docClient.send(
+          new QueryCommand({
+            TableName: this.tableName,
+            KeyConditionExpression: "PK = :pk",
+            ExpressionAttributeValues: { ":pk": `INCIDENT#${incidentId}` },
+          })
+        ),
+        this.listIncidents(eventId),
+        this.listZones(eventId),
+      ]);
+
     const allReports = (repRes.Items ?? []) as ReportRecord[];
-    const primary = allReports.find(
-      (r) => r.report_id === incident.primary_report_id
-    );
-    const reports = primary
-      ? [
-          {
-            ...(() => {
-              const { reporter_reference_hash: _omit, ...rest } = primary;
-              return rest;
-            })(),
-            relationship_type: "PRIMARY" as const,
-          },
-        ]
-      : [];
-
-    const incItemsRes = await this.docClient.send(
-      new QueryCommand({
-        TableName: this.tableName,
-        KeyConditionExpression: "PK = :pk",
-        ExpressionAttributeValues: { ":pk": `INCIDENT#${incidentId}` },
-      })
-    );
-
+    const reportsById = new Map(allReports.map((r) => [r.report_id, r]));
     const incItems = incItemsRes.Items ?? [];
+
+    const reportLinks = incItems
+      .filter((i) => i.entity_type === "REPORT_INCIDENT_LINK")
+      .map((i) => i as ReportIncidentLink);
+
+    const linkedReports = reportLinks
+      .map((link) => {
+        const rep = reportsById.get(link.report_id);
+        if (!rep) return null;
+        const { reporter_reference_hash: _omit, ...rest } = rep;
+        return {
+          ...rest,
+          relationship_type: link.relationship_type,
+        };
+      })
+      .filter((r): r is NonNullable<typeof r> => r !== null)
+      .sort((a, b) =>
+        a.relationship_type === "PRIMARY"
+          ? -1
+          : b.relationship_type === "PRIMARY"
+            ? 1
+            : 0
+      );
+
+    const primary = reportsById.get(incident.primary_report_id);
+    const reports =
+      linkedReports.length > 0
+        ? linkedReports
+        : primary
+          ? [
+              {
+                ...(() => {
+                  const { reporter_reference_hash: _omit, ...rest } = primary;
+                  return rest;
+                })(),
+                relationship_type: "PRIMARY" as const,
+              },
+            ]
+          : [];
+
     const history = incItems
       .filter((i) => i.entity_type === "INCIDENT_HISTORY")
       .map((i) => i as IncidentHistoryRecord)
@@ -493,6 +651,52 @@ export class DynamoDbRepository implements FestiveSafeRepository {
         | AiAnalysisRecord
         | undefined) ?? null;
 
+    const zonesById = new Map(eventZones.map((z) => [z.zone_id, z]));
+    const incidentsById = new Map(eventIncidents.map((i) => [i.incident_id, i]));
+
+    const incidentLinks = incItems
+      .filter((i) => i.entity_type === "INCIDENT_LINK")
+      .map((i) => i as IncidentLinkRecord);
+
+    const linkedIncidents: LinkedIncidentSummary[] = incidentLinks
+      .map((l) => {
+        const target = incidentsById.get(l.target_incident_id);
+        if (!target) return null;
+        return {
+          incident_id: target.incident_id,
+          reference_code: target.reference_code,
+          category: target.category,
+          priority: target.priority,
+          status: target.status,
+          zone_id: target.zone_id,
+          zone_name: zonesById.get(target.zone_id)?.name ?? target.zone_id,
+          summary: target.summary,
+          relationship_type: l.relationship_type,
+          created_at: l.created_at,
+          created_by: l.created_by,
+          ...(l.note ? { note: l.note } : {}),
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null);
+
+    const separatedIds = new Set(
+      incItems
+        .filter((i) => i.entity_type === "SEPARATED_INCIDENT")
+        .map((i) => (i as SeparatedIncidentRecord).target_incident_id)
+    );
+    const excludedIds = new Set<string>([
+      ...linkedIncidents.map((l) => l.incident_id),
+      ...separatedIds,
+    ]);
+    const relatedCandidates = findRelatedIncidentCandidates({
+      targetIncident: incident,
+      targetText: primary?.original_text ?? incident.summary,
+      eventIncidents,
+      reportsById,
+      zonesById,
+      excludedIncidentIds: excludedIds,
+    });
+
     const { reporter_reference_hash: _omitHash, ...safeIncident } = incident;
     return {
       incident: safeIncident,
@@ -502,6 +706,8 @@ export class DynamoDbRepository implements FestiveSafeRepository {
       history,
       assignments,
       ai_analysis: aiAnalysis,
+      linked_incidents: linkedIncidents,
+      related_candidates: relatedCandidates,
     };
   }
 
@@ -527,10 +733,9 @@ export class DynamoDbRepository implements FestiveSafeRepository {
   async transitionIncidentStatus(
     input: TransitionIncidentStatusInput
   ): Promise<IncidentDetail | null> {
-    const existingDetail = await this.findIncidentDetailById(input.incident_id);
-    if (!existingDetail) return null;
+    const existing = await this.findRawIncidentRecord(input.incident_id);
+    if (!existing) return null;
 
-    const existing = existingDetail.incident;
     if (existing.version !== input.expected_version) {
       throw new VersionConflictError();
     }
@@ -611,7 +816,32 @@ export class DynamoDbRepository implements FestiveSafeRepository {
           },
         },
       },
+      {
+        Put: {
+          TableName: this.tableName,
+          Item: {
+            PK: `EVENT#${existing.event_id}`,
+            SK: `AUDIT#${now}#${historyEntry.history_id}`,
+            entity_type: "EVENT_AUDIT",
+            ...historyEntry,
+          },
+        },
+      },
     ];
+
+    if (existing.reporter_reference_hash) {
+      transactItems.push({
+        Update: {
+          TableName: this.tableName,
+          Key: { PK: `REF#${existing.reporter_reference_hash}`, SK: "META" },
+          UpdateExpression: "SET public_status = :pub, updated_at = :now",
+          ExpressionAttributeValues: {
+            ":pub": PUBLIC_STATUS_LABELS[input.new_status],
+            ":now": now,
+          },
+        },
+      });
+    }
 
     if (input.note) {
       const noteRecord: CoordinatorNoteRecord = {
@@ -720,6 +950,17 @@ export class DynamoDbRepository implements FestiveSafeRepository {
                 },
               },
             },
+            {
+              Put: {
+                TableName: this.tableName,
+                Item: {
+                  PK: `EVENT#${existing.event_id}`,
+                  SK: `AUDIT#${now}#${historyEntry.history_id}`,
+                  entity_type: "EVENT_AUDIT",
+                  ...historyEntry,
+                },
+              },
+            },
           ],
         })
       );
@@ -824,6 +1065,17 @@ export class DynamoDbRepository implements FestiveSafeRepository {
                 },
               },
             },
+            {
+              Put: {
+                TableName: this.tableName,
+                Item: {
+                  PK: `EVENT#${existing.event_id}`,
+                  SK: `AUDIT#${now}#${historyEntry.history_id}`,
+                  entity_type: "EVENT_AUDIT",
+                  ...historyEntry,
+                },
+              },
+            },
           ],
         })
       );
@@ -897,6 +1149,10 @@ export class DynamoDbRepository implements FestiveSafeRepository {
     return responder;
   }
 
+  async getResponder(responderId: string): Promise<ResponderRecord | null> {
+    return this.getResponderById(responderId);
+  }
+
   private async getResponderById(
     responderId: string
   ): Promise<ResponderRecord | null> {
@@ -947,9 +1203,14 @@ export class DynamoDbRepository implements FestiveSafeRepository {
   async assignIncident(
     input: AssignIncidentInput
   ): Promise<IncidentDetail | null> {
-    const detail = await this.findIncidentDetailById(input.incident_id);
+    const rawIncident = await this.findRawIncidentRecord(input.incident_id);
+    if (!rawIncident) return null;
+    const detail = await this.getIncidentDetail(
+      rawIncident.event_id,
+      rawIncident.incident_id
+    );
     if (!detail) return null;
-    const incident = detail.incident;
+    const incident = rawIncident;
     if (incident.version !== input.expected_version) {
       throw new VersionConflictError();
     }
@@ -1089,7 +1350,47 @@ export class DynamoDbRepository implements FestiveSafeRepository {
           },
         },
       },
+      {
+        Put: {
+          TableName: this.tableName,
+          Item: {
+            PK: `EVENT#${incident.event_id}`,
+            SK: `AUDIT#${now}#${historyEntry.history_id}`,
+            entity_type: "EVENT_AUDIT",
+            ...historyEntry,
+          },
+        },
+      },
+      {
+        Put: {
+          TableName: this.tableName,
+          Item: {
+            PK: `ASSIGN#${assignmentId}`,
+            SK: "META",
+            entity_type: "ASSIGNMENT_LOOKUP",
+            assignment_id: assignmentId,
+            incident_id: incident.incident_id,
+            event_id: incident.event_id,
+            responder_id: responder.responder_id,
+            assigned_at: now,
+          },
+        },
+      },
     ];
+
+    if (incident.reporter_reference_hash) {
+      transactItems.push({
+        Update: {
+          TableName: this.tableName,
+          Key: { PK: `REF#${incident.reporter_reference_hash}`, SK: "META" },
+          UpdateExpression: "SET public_status = :pub, updated_at = :now",
+          ExpressionAttributeValues: {
+            ":pub": PUBLIC_STATUS_LABELS.ASSIGNED,
+            ":now": now,
+          },
+        },
+      });
+    }
 
     if (activeAssignment) {
       transactItems.push(
@@ -1130,28 +1431,48 @@ export class DynamoDbRepository implements FestiveSafeRepository {
       );
     }
 
-    await this.docClient.send(
-      new TransactWriteCommand({ TransactItems: transactItems })
-    );
+    try {
+      await this.docClient.send(
+        new TransactWriteCommand({ TransactItems: transactItems })
+      );
+    } catch (err: unknown) {
+      if (
+        typeof err === "object" &&
+        err !== null &&
+        "name" in err &&
+        err.name === "TransactionCanceledException"
+      ) {
+        throw new VersionConflictError();
+      }
+      throw err;
+    }
     return this.getIncidentDetail(incident.event_id, incident.incident_id);
   }
 
   private async findAssignmentById(
     assignmentId: string
   ): Promise<AssignmentRecord | null> {
-    const res = await this.docClient.send(
-      new QueryCommand({
+    const lookupRes = await this.docClient.send(
+      new GetCommand({
         TableName: this.tableName,
-        IndexName: "GSI2",
-        KeyConditionExpression: "begins_with(GSI2PK, :p)",
-        ExpressionAttributeValues: { ":p": "ASSIGNEE#" },
+        Key: { PK: `ASSIGN#${assignmentId}`, SK: "META" },
       })
-    ).catch(() => null);
-    if (!res) return null;
-    const match = (res.Items ?? []).find(
-      (i) => (i as AssignmentRecord).assignment_id === assignmentId
     );
-    return (match as AssignmentRecord | undefined) ?? null;
+    const lookup = lookupRes.Item as
+      | { incident_id?: string; assigned_at?: string }
+      | undefined;
+    if (!lookup?.incident_id || !lookup?.assigned_at) return null;
+
+    const asgnRes = await this.docClient.send(
+      new GetCommand({
+        TableName: this.tableName,
+        Key: {
+          PK: `INCIDENT#${lookup.incident_id}`,
+          SK: `ASSIGN#${lookup.assigned_at}#${assignmentId}`,
+        },
+      })
+    );
+    return (asgnRes.Item as AssignmentRecord | undefined) ?? null;
   }
 
   async listResponderAssignments(
@@ -1169,11 +1490,15 @@ export class DynamoDbRepository implements FestiveSafeRepository {
     const items = (res.Items ?? []) as AssignmentRecord[];
     const views: ResponderAssignmentView[] = [];
     for (const a of items) {
-      const detail = await this.getIncidentDetail(a.event_id, a.incident_id);
+      const [detail, evt] = await Promise.all([
+        this.getIncidentDetail(a.event_id, a.incident_id),
+        this.getEvent(a.event_id),
+      ]);
       if (detail) {
         views.push({
           assignment: a,
           is_overdue: isAssignmentOverdue(a),
+          event_name: evt?.name ?? "Event",
           incident: detail.incident,
           zone: detail.zone,
           original_description:
@@ -1197,22 +1522,10 @@ export class DynamoDbRepository implements FestiveSafeRepository {
       );
     }
     const now = new Date().toISOString();
-    await this.docClient.send(
-      new UpdateCommand({
-        TableName: this.tableName,
-        Key: {
-          PK: `INCIDENT#${existing.incident_id}`,
-          SK: `ASSIGN#${existing.assigned_at}#${existing.assignment_id}`,
-        },
-        UpdateExpression: "SET #status = :ack, acknowledged_at = :now",
-        ExpressionAttributeNames: { "#status": "status" },
-        ExpressionAttributeValues: { ":ack": "ACKNOWLEDGED", ":now": now },
-      })
-    );
-    const detail = await this.getIncidentDetail(
-      existing.event_id,
-      existing.incident_id
-    );
+    const [detail, evt] = await Promise.all([
+      this.getIncidentDetail(existing.event_id, existing.incident_id),
+      this.getEvent(existing.event_id),
+    ]);
     if (!detail) return null;
     const hist: IncidentHistoryRecord = {
       history_id: `hist_${randomUUID().slice(0, 12)}`,
@@ -1228,23 +1541,69 @@ export class DynamoDbRepository implements FestiveSafeRepository {
       actor_role: "RESPONDER",
       actor_mode: actorMode,
       timestamp: now,
+      note: `Acknowledged by ${existing.responder_name}`,
     };
     await this.docClient.send(
-      new PutCommand({
-        TableName: this.tableName,
-        Item: {
-          PK: `INCIDENT#${existing.incident_id}`,
-          SK: `HIST#${now}#${hist.history_id}`,
-          entity_type: "INCIDENT_HISTORY",
-          ...hist,
-        },
+      new TransactWriteCommand({
+        TransactItems: [
+          {
+            Update: {
+              TableName: this.tableName,
+              Key: {
+                PK: `INCIDENT#${existing.incident_id}`,
+                SK: `ASSIGN#${existing.assigned_at}#${existing.assignment_id}`,
+              },
+              UpdateExpression: "SET #status = :ack, acknowledged_at = :now",
+              ExpressionAttributeNames: { "#status": "status" },
+              ExpressionAttributeValues: { ":ack": "ACKNOWLEDGED", ":now": now },
+            },
+          },
+          {
+            Update: {
+              TableName: this.tableName,
+              Key: {
+                PK: `EVENT#${existing.event_id}`,
+                SK: `INCIDENT#${existing.incident_id}`,
+              },
+              UpdateExpression: "SET updated_at = :now, #version = :nextVer",
+              ExpressionAttributeNames: { "#version": "version" },
+              ExpressionAttributeValues: {
+                ":now": now,
+                ":nextVer": detail.incident.version + 1,
+              },
+            },
+          },
+          {
+            Put: {
+              TableName: this.tableName,
+              Item: {
+                PK: `INCIDENT#${existing.incident_id}`,
+                SK: `HIST#${now}#${hist.history_id}`,
+                entity_type: "INCIDENT_HISTORY",
+                ...hist,
+              },
+            },
+          },
+          {
+            Put: {
+              TableName: this.tableName,
+              Item: {
+                PK: `EVENT#${existing.event_id}`,
+                SK: `AUDIT#${now}#${hist.history_id}`,
+                entity_type: "EVENT_AUDIT",
+                ...hist,
+              },
+            },
+          },
+        ],
       })
     );
     const updated = { ...existing, status: "ACKNOWLEDGED" as const, acknowledged_at: now };
     return {
       assignment: updated,
       is_overdue: false,
-      incident: detail.incident,
+      event_name: evt?.name ?? "Event",
+      incident: { ...detail.incident, updated_at: now, version: detail.incident.version + 1 },
       zone: detail.zone,
       original_description:
         detail.reports[0]?.original_text ?? detail.incident.summary,
@@ -1264,72 +1623,112 @@ export class DynamoDbRepository implements FestiveSafeRepository {
       );
     }
     const now = new Date().toISOString();
-    const detail = await this.getIncidentDetail(
-      existing.event_id,
-      existing.incident_id
-    );
-    if (!detail) return null;
+    const [rawIncident, detail, evt] = await Promise.all([
+      this.getRawIncidentRecord(existing.event_id, existing.incident_id),
+      this.getIncidentDetail(existing.event_id, existing.incident_id),
+      this.getEvent(existing.event_id),
+    ]);
+    if (!rawIncident || !detail) return null;
     const hist: IncidentHistoryRecord = {
       history_id: `hist_${randomUUID().slice(0, 12)}`,
       incident_id: existing.incident_id,
       event_id: existing.event_id,
       assignment_id: existing.assignment_id,
-      previous_status: detail.incident.status,
+      previous_status: rawIncident.status,
       new_status: "IN_PROGRESS",
-      previous_value: detail.incident.status,
+      previous_value: rawIncident.status,
       new_value: "IN_PROGRESS",
       action: "WORK_STARTED",
       actor_id: existing.responder_id,
       actor_role: "RESPONDER",
       actor_mode: actorMode,
       timestamp: now,
+      note: `Work started by ${existing.responder_name}`,
     };
+    const transactItems: NonNullable<
+      ConstructorParameters<typeof TransactWriteCommand>[0]["TransactItems"]
+    > = [
+      {
+        Update: {
+          TableName: this.tableName,
+          Key: {
+            PK: `INCIDENT#${existing.incident_id}`,
+            SK: `ASSIGN#${existing.assigned_at}#${existing.assignment_id}`,
+          },
+          UpdateExpression: "SET #status = :prog, started_at = :now",
+          ExpressionAttributeNames: { "#status": "status" },
+          ExpressionAttributeValues: { ":prog": "IN_PROGRESS", ":now": now },
+        },
+      },
+      {
+        Update: {
+          TableName: this.tableName,
+          Key: {
+            PK: `EVENT#${existing.event_id}`,
+            SK: `INCIDENT#${existing.incident_id}`,
+          },
+          UpdateExpression:
+            "SET #status = :prog, GSI1PK = :gsi1pk, GSI1SK = :gsi1sk, updated_at = :now, #version = :nextVer",
+          ExpressionAttributeNames: { "#status": "status", "#version": "version" },
+          ExpressionAttributeValues: {
+            ":prog": "IN_PROGRESS",
+            ":gsi1pk": `EVENT#${existing.event_id}#STATUS#IN_PROGRESS`,
+            ":gsi1sk": `${now}#${existing.incident_id}`,
+            ":now": now,
+            ":nextVer": rawIncident.version + 1,
+          },
+        },
+      },
+      {
+        Put: {
+          TableName: this.tableName,
+          Item: {
+            PK: `INCIDENT#${existing.incident_id}`,
+            SK: `HIST#${now}#${hist.history_id}`,
+            entity_type: "INCIDENT_HISTORY",
+            ...hist,
+          },
+        },
+      },
+      {
+        Put: {
+          TableName: this.tableName,
+          Item: {
+            PK: `EVENT#${existing.event_id}`,
+            SK: `AUDIT#${now}#${hist.history_id}`,
+            entity_type: "EVENT_AUDIT",
+            ...hist,
+          },
+        },
+      },
+    ];
+    if (rawIncident.reporter_reference_hash) {
+      transactItems.push({
+        Update: {
+          TableName: this.tableName,
+          Key: { PK: `REF#${rawIncident.reporter_reference_hash}`, SK: "META" },
+          UpdateExpression: "SET public_status = :pub, updated_at = :now",
+          ExpressionAttributeValues: {
+            ":pub": PUBLIC_STATUS_LABELS.IN_PROGRESS,
+            ":now": now,
+          },
+        },
+      });
+    }
     await this.docClient.send(
-      new TransactWriteCommand({
-        TransactItems: [
-          {
-            Update: {
-              TableName: this.tableName,
-              Key: {
-                PK: `INCIDENT#${existing.incident_id}`,
-                SK: `ASSIGN#${existing.assigned_at}#${existing.assignment_id}`,
-              },
-              UpdateExpression: "SET #status = :prog, started_at = :now",
-              ExpressionAttributeNames: { "#status": "status" },
-              ExpressionAttributeValues: { ":prog": "IN_PROGRESS", ":now": now },
-            },
-          },
-          {
-            Update: {
-              TableName: this.tableName,
-              Key: {
-                PK: `EVENT#${existing.event_id}`,
-                SK: `INCIDENT#${existing.incident_id}`,
-              },
-              UpdateExpression: "SET #status = :prog, updated_at = :now",
-              ExpressionAttributeNames: { "#status": "status" },
-              ExpressionAttributeValues: { ":prog": "IN_PROGRESS", ":now": now },
-            },
-          },
-          {
-            Put: {
-              TableName: this.tableName,
-              Item: {
-                PK: `INCIDENT#${existing.incident_id}`,
-                SK: `HIST#${now}#${hist.history_id}`,
-                entity_type: "INCIDENT_HISTORY",
-                ...hist,
-              },
-            },
-          },
-        ],
-      })
+      new TransactWriteCommand({ TransactItems: transactItems })
     );
     const updated = { ...existing, status: "IN_PROGRESS" as const, started_at: now };
     return {
       assignment: updated,
       is_overdue: false,
-      incident: { ...detail.incident, status: "IN_PROGRESS" },
+      event_name: evt?.name ?? "Event",
+      incident: {
+        ...detail.incident,
+        status: "IN_PROGRESS",
+        updated_at: now,
+        version: rawIncident.version + 1,
+      },
       zone: detail.zone,
       original_description:
         detail.reports[0]?.original_text ?? detail.incident.summary,
@@ -1350,10 +1749,10 @@ export class DynamoDbRepository implements FestiveSafeRepository {
       );
     }
     const now = new Date().toISOString();
-    const detail = await this.getIncidentDetail(
-      existing.event_id,
-      existing.incident_id
-    );
+    const [detail, evt] = await Promise.all([
+      this.getIncidentDetail(existing.event_id, existing.incident_id),
+      this.getEvent(existing.event_id),
+    ]);
     if (!detail) return null;
     const hist: IncidentHistoryRecord = {
       history_id: `hist_${randomUUID().slice(0, 12)}`,
@@ -1369,7 +1768,7 @@ export class DynamoDbRepository implements FestiveSafeRepository {
       actor_role: "RESPONDER",
       actor_mode: actorMode,
       timestamp: now,
-      note: resolutionNotes,
+      note: `Completion submitted by ${existing.responder_name}: ${resolutionNotes}`,
     };
     await this.docClient.send(
       new TransactWriteCommand({
@@ -1392,12 +1791,38 @@ export class DynamoDbRepository implements FestiveSafeRepository {
             },
           },
           {
+            Update: {
+              TableName: this.tableName,
+              Key: {
+                PK: `EVENT#${existing.event_id}`,
+                SK: `INCIDENT#${existing.incident_id}`,
+              },
+              UpdateExpression: "SET updated_at = :now, #version = :nextVer",
+              ExpressionAttributeNames: { "#version": "version" },
+              ExpressionAttributeValues: {
+                ":now": now,
+                ":nextVer": detail.incident.version + 1,
+              },
+            },
+          },
+          {
             Put: {
               TableName: this.tableName,
               Item: {
                 PK: `INCIDENT#${existing.incident_id}`,
                 SK: `HIST#${now}#${hist.history_id}`,
                 entity_type: "INCIDENT_HISTORY",
+                ...hist,
+              },
+            },
+          },
+          {
+            Put: {
+              TableName: this.tableName,
+              Item: {
+                PK: `EVENT#${existing.event_id}`,
+                SK: `AUDIT#${now}#${hist.history_id}`,
+                entity_type: "EVENT_AUDIT",
                 ...hist,
               },
             },
@@ -1414,7 +1839,8 @@ export class DynamoDbRepository implements FestiveSafeRepository {
     return {
       assignment: updated,
       is_overdue: false,
-      incident: detail.incident,
+      event_name: evt?.name ?? "Event",
+      incident: { ...detail.incident, updated_at: now, version: detail.incident.version + 1 },
       zone: detail.zone,
       original_description:
         detail.reports[0]?.original_text ?? detail.incident.summary,
@@ -1424,9 +1850,14 @@ export class DynamoDbRepository implements FestiveSafeRepository {
   async reviewAssignmentCompletion(
     input: ReviewCompletionInput
   ): Promise<IncidentDetail | null> {
-    const detail = await this.findIncidentDetailById(input.incident_id);
+    const rawIncident = await this.findRawIncidentRecord(input.incident_id);
+    if (!rawIncident) return null;
+    const detail = await this.getIncidentDetail(
+      rawIncident.event_id,
+      rawIncident.incident_id
+    );
     if (!detail) return null;
-    const incident = detail.incident;
+    const incident = rawIncident;
     if (incident.version !== input.expected_version) {
       throw new VersionConflictError();
     }
@@ -1462,7 +1893,13 @@ export class DynamoDbRepository implements FestiveSafeRepository {
       actor_role: "COORDINATOR",
       actor_mode: input.actor_mode,
       timestamp: now,
-      ...(input.note ? { note: input.note } : {}),
+      ...(isApprove
+        ? input.note
+          ? { note: input.note }
+          : {}
+        : input.note
+          ? { reason: input.note }
+          : {}),
     };
 
     const transactItems: NonNullable<
@@ -1476,14 +1913,20 @@ export class DynamoDbRepository implements FestiveSafeRepository {
             SK: `INCIDENT#${incident.incident_id}`,
           },
           UpdateExpression: isApprove
-            ? "SET #status = :resolved, updated_at = :now, #version = :nextVer"
+            ? "SET #status = :resolved, GSI1PK = :gsi1pk, GSI1SK = :gsi1sk, updated_at = :now, #version = :nextVer"
             : "SET updated_at = :now, #version = :nextVer",
           ConditionExpression: "#version = :expectedVer AND attribute_exists(PK)",
           ExpressionAttributeNames: isApprove
             ? { "#status": "status", "#version": "version" }
             : { "#version": "version" },
           ExpressionAttributeValues: {
-            ...(isApprove ? { ":resolved": "RESOLVED" } : {}),
+            ...(isApprove
+              ? {
+                  ":resolved": "RESOLVED",
+                  ":gsi1pk": `EVENT#${incident.event_id}#STATUS#RESOLVED`,
+                  ":gsi1sk": `${now}#${incident.incident_id}`,
+                }
+              : {}),
             ":now": now,
             ":nextVer": incident.version + 1,
             ":expectedVer": input.expected_version,
@@ -1498,12 +1941,17 @@ export class DynamoDbRepository implements FestiveSafeRepository {
             SK: `ASSIGN#${assignment.assigned_at}#${assignment.assignment_id}`,
           },
           UpdateExpression: isApprove
-            ? "SET #status = :closed, closed_at = :now, reviewed_by = :actor, review_decision = :dec"
-            : "SET #status = :prog, reviewed_by = :actor, review_decision = :dec, review_note = :note",
+            ? "SET #status = :closed, closed_at = :now, reviewed_by = :actor, review_decision = :dec" +
+              (input.note ? ", review_note = :note" : "")
+            : "SET #status = :prog, reviewed_by = :actor, review_decision = :dec, review_note = :note REMOVE completion_submitted_at",
           ExpressionAttributeNames: { "#status": "status" },
           ExpressionAttributeValues: {
             ...(isApprove
-              ? { ":closed": "CLOSED", ":now": now }
+              ? {
+                  ":closed": "CLOSED",
+                  ":now": now,
+                  ...(input.note ? { ":note": input.note } : {}),
+                }
               : { ":prog": "IN_PROGRESS", ":note": input.note ?? "" }),
             ":actor": input.actor_id,
             ":dec": input.decision,
@@ -1517,6 +1965,17 @@ export class DynamoDbRepository implements FestiveSafeRepository {
             PK: `INCIDENT#${incident.incident_id}`,
             SK: `HIST#${now}#${hist.history_id}`,
             entity_type: "INCIDENT_HISTORY",
+            ...hist,
+          },
+        },
+      },
+      {
+        Put: {
+          TableName: this.tableName,
+          Item: {
+            PK: `EVENT#${incident.event_id}`,
+            SK: `AUDIT#${now}#${hist.history_id}`,
+            entity_type: "EVENT_AUDIT",
             ...hist,
           },
         },
@@ -1541,11 +2000,36 @@ export class DynamoDbRepository implements FestiveSafeRepository {
           },
         },
       });
+      if (incident.reporter_reference_hash) {
+        transactItems.push({
+          Update: {
+            TableName: this.tableName,
+            Key: { PK: `REF#${incident.reporter_reference_hash}`, SK: "META" },
+            UpdateExpression: "SET public_status = :pub, updated_at = :now",
+            ExpressionAttributeValues: {
+              ":pub": PUBLIC_STATUS_LABELS.RESOLVED,
+              ":now": now,
+            },
+          },
+        });
+      }
     }
 
-    await this.docClient.send(
-      new TransactWriteCommand({ TransactItems: transactItems })
-    );
+    try {
+      await this.docClient.send(
+        new TransactWriteCommand({ TransactItems: transactItems })
+      );
+    } catch (err: unknown) {
+      if (
+        typeof err === "object" &&
+        err !== null &&
+        "name" in err &&
+        err.name === "TransactionCanceledException"
+      ) {
+        throw new VersionConflictError();
+      }
+      throw err;
+    }
     return this.getIncidentDetail(incident.event_id, incident.incident_id);
   }
 
@@ -1601,6 +2085,18 @@ export class DynamoDbRepository implements FestiveSafeRepository {
     // In AWS Cognito mode, event memberships are managed via Cognito/USER#PROFILE
   }
 
+  async listEventAiAnalyses(eventId: string): Promise<AiAnalysisRecord[]> {
+    const res = await this.docClient.send(
+      new QueryCommand({
+        TableName: this.tableName,
+        IndexName: "GSI1",
+        KeyConditionExpression: "GSI1PK = :pk",
+        ExpressionAttributeValues: { ":pk": `EVENT#${eventId}#AI` },
+      })
+    );
+    return (res.Items ?? []) as AiAnalysisRecord[];
+  }
+
   async saveAiAnalysis(
     record: AiAnalysisRecord,
     retryActor?: { actor_id: string; actor_mode: "local_dev" | "cognito" }
@@ -1625,6 +2121,8 @@ export class DynamoDbRepository implements FestiveSafeRepository {
           Item: {
             PK: `INCIDENT#${record.incident_id}`,
             SK: "AI#LATEST",
+            GSI1PK: `EVENT#${record.event_id}#AI`,
+            GSI1SK: `${record.processed_at}#${record.incident_id}`,
             entity_type: "AI_ANALYSIS",
             ...record,
           },
@@ -1778,11 +2276,13 @@ export class DynamoDbRepository implements FestiveSafeRepository {
                   SK: "AI#LATEST",
                 },
                 UpdateExpression:
-                  "SET review_status = :rs, reviewed_by = :rb, reviewed_at = :now",
+                  "SET review_status = :rs, reviewed_by = :rb, reviewed_at = :now" +
+                  (input.note ? ", review_note = :rnote" : ""),
                 ExpressionAttributeValues: {
                   ":rs": reviewStatus,
                   ":rb": input.actor_id,
                   ":now": now,
+                  ...(input.note ? { ":rnote": input.note } : {}),
                 },
               },
             },
@@ -1824,6 +2324,333 @@ export class DynamoDbRepository implements FestiveSafeRepository {
     }
 
     return this.getIncidentDetail(existing.event_id, existing.incident_id);
+  }
+
+  async linkOrSeparateIncidents(
+    input: LinkIncidentInput
+  ): Promise<IncidentDetail | null> {
+    const existing = await this.findRawIncidentRecord(input.incident_id);
+    if (!existing) return null;
+
+    if (existing.version !== input.expected_version) {
+      throw new VersionConflictError();
+    }
+    if (input.target_incident_id === input.incident_id) {
+      throw new DomainRuleError(
+        "SELF_LINK_NOT_ALLOWED",
+        "An incident cannot be linked to itself"
+      );
+    }
+
+    const target = await this.findRawIncidentRecord(input.target_incident_id);
+    if (!target) {
+      throw new DomainRuleError(
+        "TARGET_INCIDENT_NOT_FOUND",
+        "Target incident not found"
+      );
+    }
+    if (target.event_id !== existing.event_id) {
+      throw new DomainRuleError(
+        "CROSS_EVENT_LINK_FORBIDDEN",
+        "Cannot link incidents from different events"
+      );
+    }
+
+    const existingDetail = await this.getIncidentDetail(
+      existing.event_id,
+      existing.incident_id
+    );
+    const existingLink = existingDetail?.linked_incidents?.find(
+      (l) => l.incident_id === target.incident_id
+    );
+
+    const now = new Date().toISOString();
+    const transactItems: NonNullable<
+      ConstructorParameters<typeof TransactWriteCommand>[0]["TransactItems"]
+    > = [
+      {
+        Update: {
+          TableName: this.tableName,
+          Key: {
+            PK: `EVENT#${existing.event_id}`,
+            SK: `INCIDENT#${existing.incident_id}`,
+          },
+          UpdateExpression: "SET updated_at = :now, #version = :nextVer",
+          ConditionExpression: "#version = :expectedVer AND attribute_exists(PK)",
+          ExpressionAttributeNames: { "#version": "version" },
+          ExpressionAttributeValues: {
+            ":now": now,
+            ":nextVer": existing.version + 1,
+            ":expectedVer": input.expected_version,
+          },
+        },
+      },
+    ];
+
+    let action = "";
+    let newValue = "";
+    let noteText = input.note;
+
+    if (input.relationship_type === "SEPARATE") {
+      action = "INCIDENT_MARKED_SEPARATE";
+      newValue = "SEPARATE";
+      noteText =
+        noteText ??
+        `Marked ${target.reference_code} (${target.incident_id}) as separate`;
+
+      transactItems.push(
+        {
+          Delete: {
+            TableName: this.tableName,
+            Key: {
+              PK: `INCIDENT#${existing.incident_id}`,
+              SK: `LINK#INC#${target.incident_id}`,
+            },
+          },
+        },
+        {
+          Delete: {
+            TableName: this.tableName,
+            Key: {
+              PK: `INCIDENT#${target.incident_id}`,
+              SK: `LINK#INC#${existing.incident_id}`,
+            },
+          },
+        },
+        {
+          Delete: {
+            TableName: this.tableName,
+            Key: {
+              PK: `INCIDENT#${existing.incident_id}`,
+              SK: `LINK#REPORT#${target.primary_report_id}`,
+            },
+          },
+        },
+        {
+          Delete: {
+            TableName: this.tableName,
+            Key: {
+              PK: `INCIDENT#${target.incident_id}`,
+              SK: `LINK#REPORT#${existing.primary_report_id}`,
+            },
+          },
+        },
+        {
+          Put: {
+            TableName: this.tableName,
+            Item: {
+              PK: `INCIDENT#${existing.incident_id}`,
+              SK: `SEP#INC#${target.incident_id}`,
+              entity_type: "SEPARATED_INCIDENT",
+              incident_id: existing.incident_id,
+              target_incident_id: target.incident_id,
+              event_id: existing.event_id,
+              created_by: input.actor_id,
+              created_at: now,
+              ...(input.note ? { note: input.note } : {}),
+            },
+          },
+        },
+        {
+          Put: {
+            TableName: this.tableName,
+            Item: {
+              PK: `INCIDENT#${target.incident_id}`,
+              SK: `SEP#INC#${existing.incident_id}`,
+              entity_type: "SEPARATED_INCIDENT",
+              incident_id: target.incident_id,
+              target_incident_id: existing.incident_id,
+              event_id: existing.event_id,
+              created_by: input.actor_id,
+              created_at: now,
+              ...(input.note ? { note: input.note } : {}),
+            },
+          },
+        }
+      );
+    } else {
+      if (existingLink && existingLink.relationship_type === input.relationship_type) {
+        throw new DomainRuleError(
+          "DUPLICATE_LINK",
+          `Incident is already linked to ${target.reference_code} as ${input.relationship_type}`
+        );
+      }
+
+      action =
+        input.relationship_type === "DUPLICATE"
+          ? "INCIDENT_CONFIRMED_DUPLICATE"
+          : "INCIDENT_LINKED_RELATED";
+      newValue = input.relationship_type;
+      noteText =
+        noteText ??
+        `Linked ${target.reference_code} (${target.incident_id}) as ${input.relationship_type}`;
+
+      transactItems.push(
+        {
+          Delete: {
+            TableName: this.tableName,
+            Key: {
+              PK: `INCIDENT#${existing.incident_id}`,
+              SK: `SEP#INC#${target.incident_id}`,
+            },
+          },
+        },
+        {
+          Delete: {
+            TableName: this.tableName,
+            Key: {
+              PK: `INCIDENT#${target.incident_id}`,
+              SK: `SEP#INC#${existing.incident_id}`,
+            },
+          },
+        },
+        {
+          Put: {
+            TableName: this.tableName,
+            Item: {
+              PK: `INCIDENT#${existing.incident_id}`,
+              SK: `LINK#INC#${target.incident_id}`,
+              entity_type: "INCIDENT_LINK",
+              incident_id: existing.incident_id,
+              target_incident_id: target.incident_id,
+              event_id: existing.event_id,
+              relationship_type: input.relationship_type,
+              created_by: input.actor_id,
+              created_at: now,
+              ...(input.note ? { note: input.note } : {}),
+            },
+          },
+        },
+        {
+          Put: {
+            TableName: this.tableName,
+            Item: {
+              PK: `INCIDENT#${target.incident_id}`,
+              SK: `LINK#INC#${existing.incident_id}`,
+              entity_type: "INCIDENT_LINK",
+              incident_id: target.incident_id,
+              target_incident_id: existing.incident_id,
+              event_id: existing.event_id,
+              relationship_type: input.relationship_type,
+              created_by: input.actor_id,
+              created_at: now,
+              ...(input.note ? { note: input.note } : {}),
+            },
+          },
+        },
+        {
+          Put: {
+            TableName: this.tableName,
+            Item: {
+              PK: `INCIDENT#${existing.incident_id}`,
+              SK: `LINK#REPORT#${target.primary_report_id}`,
+              entity_type: "REPORT_INCIDENT_LINK",
+              incident_id: existing.incident_id,
+              report_id: target.primary_report_id,
+              event_id: existing.event_id,
+              relationship_type: input.relationship_type,
+              created_at: now,
+            },
+          },
+        }
+      );
+    }
+
+    const hist: IncidentHistoryRecord = {
+      history_id: `hist_${randomUUID().slice(0, 12)}`,
+      incident_id: existing.incident_id,
+      event_id: existing.event_id,
+      previous_status: existing.status,
+      new_status: existing.status,
+      previous_value: target.reference_code,
+      new_value: newValue,
+      action,
+      actor_id: input.actor_id,
+      actor_role: "COORDINATOR",
+      actor_mode: input.actor_mode,
+      timestamp: now,
+      note: noteText,
+    };
+
+    transactItems.push(
+      {
+        Put: {
+          TableName: this.tableName,
+          Item: {
+            PK: `INCIDENT#${existing.incident_id}`,
+            SK: `HIST#${now}#${hist.history_id}`,
+            entity_type: "INCIDENT_HISTORY",
+            ...hist,
+          },
+        },
+      },
+      {
+        Put: {
+          TableName: this.tableName,
+          Item: {
+            PK: `EVENT#${existing.event_id}`,
+            SK: `AUDIT#${now}#${hist.history_id}`,
+            entity_type: "EVENT_AUDIT",
+            ...hist,
+          },
+        },
+      }
+    );
+
+    try {
+      await this.docClient.send(
+        new TransactWriteCommand({ TransactItems: transactItems })
+      );
+    } catch (err: unknown) {
+      if (
+        typeof err === "object" &&
+        err !== null &&
+        "name" in err &&
+        err.name === "TransactionCanceledException"
+      ) {
+        throw new VersionConflictError();
+      }
+      throw err;
+    }
+
+    return this.getIncidentDetail(existing.event_id, existing.incident_id);
+  }
+
+  async findUserProfileByCognitoSub(
+    cognitoSub: string
+  ): Promise<UserProfileRecord | null> {
+    const res = await this.docClient.send(
+      new QueryCommand({
+        TableName: this.tableName,
+        IndexName: "GSI2",
+        KeyConditionExpression: "GSI2PK = :pk AND GSI2SK = :sk",
+        ExpressionAttributeValues: {
+          ":pk": `COGNITO#${cognitoSub}`,
+          ":sk": "PROFILE",
+        },
+        Limit: 1,
+      })
+    );
+    return (res.Items?.[0] as UserProfileRecord | undefined) ?? null;
+  }
+
+  async upsertUserProfile(
+    profile: UserProfileRecord
+  ): Promise<UserProfileRecord> {
+    await this.docClient.send(
+      new PutCommand({
+        TableName: this.tableName,
+        Item: {
+          PK: `USER#${profile.user_id}`,
+          SK: "PROFILE",
+          GSI2PK: `COGNITO#${profile.cognito_subject}`,
+          GSI2SK: "PROFILE",
+          entity_type: "USER_PROFILE",
+          ...profile,
+        },
+      })
+    );
+    return profile;
   }
 
   async getPublicStatus(
